@@ -180,7 +180,7 @@ bool qsa_block_scores_topk(const float* pooled, int64_t pooled_stride, const flo
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || pooled_stride < IDX_DIM ||
         cap < qsa_selection_width(kTopkMaxCells, s) || max_blocks <= 0 || max_blocks > kFusedMaxBlocks ||
         pooled == nullptr || dead == nullptr || q_idx == nullptr || steps == nullptr || scores == nullptr ||
-        ids == nullptr || stream == nullptr)
+        ids == nullptr)
         return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
