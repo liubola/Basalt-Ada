@@ -213,10 +213,17 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
         stamp(cur_step, 7);
-        if (!dense_proj_weight(32, *wk, v_.xq_, xm, v_.kcur_, (int) N, (int) (NKV * HD), n, cs,
-                               v.name("attn_k.weight"), err)) return false;
-        if (!dense_proj_weight(32, *wv, v_.xq_, xm, v_.vcur_, (int) N, (int) (NKV * HD), n, cs,
-                               v.name("attn_v.weight"), err)) return false;
+        // K and V in one pair launch when both weights carry native blocks of a supported type; else the two projections
+        if (wk->native_data != nullptr && wv->native_data != nullptr &&
+            kernels::dense_tc_pair_supported(wk->native_type, wv->native_type, (int) N))
+            kernels::dense_tc_pair(wk->native_type, wk->native_data, v_.kcur_, (int) (NKV * HD),
+                                   wv->native_type, wv->native_data, v_.vcur_, (int) (NKV * HD), v_.xq_, (int) N, n, cs);
+        else {
+            if (!dense_proj_weight(32, *wk, v_.xq_, xm, v_.kcur_, (int) N, (int) (NKV * HD), n, cs,
+                                   v.name("attn_k.weight"), err)) return false;
+            if (!dense_proj_weight(32, *wv, v_.xq_, xm, v_.vcur_, (int) N, (int) (NKV * HD), n, cs,
+                                   v.name("attn_v.weight"), err)) return false;
+        }
         adapt(l, {{Proj::K, v_.kcur_, NKV * HD}, {Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdMain, cs);
     }
     if (fused_pre || fused_q4) {
