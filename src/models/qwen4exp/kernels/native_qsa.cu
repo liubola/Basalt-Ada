@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
@@ -62,6 +63,62 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
     const float scale = rsqrtf(mean + epsilon);
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
         output[col] = scale * input[col] * gamma[col];
+}
+// qsa_dec_fused_body.inc's norm_scale256 and rope_row, the same expressions: norm<BlockSize>'s reduction (a
+// thread holds column d, x = 0 past n_cols, the same warp tree) and native_rope.cu's apply on the row in shared
+// memory (pairs below n_rot/2 rotate in place). One block per row; every read of input precedes every write
+// of output, so exact in-place use stays exact.
+struct NormRopeArgs {
+    float theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale;
+    const int32_t* mtab;
+    RopeTab rt;
+};
+__device__ __forceinline__ float norm_scale256(float x, int d, int n_cols, float epsilon, float* sums) {
+    float partial = 0.0f;
+    if (d < n_cols) partial += x * x;
+    partial = warp_sum(partial);
+    const int lane = d % 32;
+    if (lane == 0) sums[d / 32] = partial;
+    __syncthreads();
+    partial = lane < 256 / 32 ? sums[lane] : 0.0f;
+    partial = warp_sum(partial);
+    const float mean = partial / n_cols;
+    return rsqrtf(mean + epsilon);
+}
+template <bool TAB>
+__device__ __forceinline__ void rope_row(float* row, int pos, int d, const NormRopeArgs& ra) {
+    float r0 = 0.0f, r1 = 0.0f;
+    const int pair = d;
+    if (pair < 32) {   // n_rot / 2: 64 is the one rotation width here
+        float c, s;
+        if (!(TAB && rope_tab_cs(ra.rt, mrope_pos(ra.mtab, pos, pair), pair, c, s))) {
+            const float theta_extrap = mrope_pos(ra.mtab, pos, pair) * powf(ra.theta_scale, float(pair));
+            rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
+        }
+        const float a = row[pair], b = row[pair + 32];
+        r0 = a * c - b * s;
+        r1 = a * s + b * c;
+    }
+    __syncthreads();
+    if (pair < 32) {
+        row[pair] = r0;
+        row[pair + 32] = r1;
+    }
+    __syncthreads();
+}
+template <bool TAB>
+__global__ void norm_rope(const float* input, const float* gamma, float* output, int n_cols, float epsilon,
+                          const int* positions, NormRopeArgs ra) {
+    __shared__ float row[256];
+    __shared__ float sums[32];
+    const int d = threadIdx.x;
+    const int r = blockIdx.x;
+    const float x = d < n_cols ? input[(std::size_t) r * n_cols + d] : 0.0f;
+    const float scale = norm_scale256(x, d, n_cols, epsilon, sums);
+    if (d < n_cols) row[d] = scale * x * gamma[d];
+    __syncthreads();
+    rope_row<TAB>(row, positions[r], d, ra);
+    if (d < n_cols) output[(std::size_t) r * n_cols + d] = row[d];
 }
 __global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
                      int n_head, int head_dim) {
@@ -110,6 +167,37 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
         norm<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
     else
         norm<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
+    check_launch();
+}
+void native_qsa_rms_norm_rope(const float* input, const float* gamma, float* output,
+                              int n_cols, int n_rows, float epsilon, int n_rot,
+                              const RopeScaling& scaling, const int* positions, void* stream) {
+    const auto count = elements(n_cols, n_rows);
+    if (!std::isfinite(epsilon) || epsilon < 0.0f)
+        throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
+    if (!positions || n_rot != 64 || (n_cols != 128 && n_cols != 256) || n_rows < 1 || n_rows > 65535 ||
+        rope_scaling_invalid(scaling) != nullptr ||
+        reinterpret_cast<std::uintptr_t>(positions) % 4)
+        throw std::invalid_argument("native QSA norm+rope requires width 128/256, rotation 64, at most 65535 rows, valid scaling and aligned positions");
+    buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
+    if (overlap(positions, std::size_t(n_rows) * 4, output, count * 4) ||
+        overlap(positions, std::size_t(n_rows) * 4, input, count * 4))
+        throw std::invalid_argument("native QSA norm+rope requires positions outside the row buffers");
+    const float theta_scale = powf(static_cast<float>(scaling.freq_base), -2.0f / n_rot);
+    const RopeKernelArgs k = scaling.kernel_args(n_rot);   // none: the identity constants
+    NormRopeArgs ra;
+    ra.theta_scale = theta_scale;
+    ra.freq_scale = k.freq_scale;
+    ra.corr_low = k.corr_low;
+    ra.corr_high = k.corr_high;
+    ra.ext_factor = k.ext_factor;
+    ra.mscale = k.attn_factor;
+    ra.mtab = mrope_table();
+    ra.rt = rope_table_for(scaling);
+    if (ra.rt.cos != nullptr)
+        norm_rope<true><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon, positions, ra);
+    else
+        norm_rope<false><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon, positions, ra);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "basalt/kernels/rope_scaling.hpp"
+
 namespace basalt::kernels {
 
 // Pinned single-token CUDA F32 arithmetic from llama.cpp
@@ -15,6 +17,13 @@ namespace basalt::kernels {
 // Pinned 256-thread (width<1024) or 1024-thread XOR reduction, (scale*x)*gamma.
 void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float* output,
                                   int n_cols, int n_rows, float epsilon, void* stream);
+
+// The same RMS norm and RoPE in one launch: norm<BlockSize>'s per-row reduction and native_rope_apply's
+// rotation on each row, the same expressions and the same order of operations. Width 128/256, rotation 64,
+// at most 65535 rows; exact output==input is supported; positions stay outside the row buffers.
+void native_qsa_rms_norm_rope(const float* input, const float* gamma, float* output,
+                              int n_cols, int n_rows, float epsilon, int n_rot,
+                              const RopeScaling& scaling, const int* positions, void* stream);
 
 // attn/output [head_dim,n_head]; q_full [2*head_dim,n_head], each row is
 // [query channels, gate channels]. Output is attn*sigmoid(second-half gate).
