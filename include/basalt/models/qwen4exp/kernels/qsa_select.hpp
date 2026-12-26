@@ -74,6 +74,15 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                                                    ///< chosen by this, not by the capacity max_blocks (a long
                                                    ///< --max-context otherwise sends every short prompt to the slow one).
                                                                                                       ///< Omit it for captured graphs whose context can grow after capture.
+/// qsa_block_topk with the capacity's wide calls routed to the partitioned select (qsa_block_topk_part): when the call
+/// would run the wide kernel (past the register kernel's reach), the shapes are its and `part_scratch` holds at least
+/// one query's candidates (`part_scratch_bytes` >= qsa_block_topk_part_scratch_bytes(1, max_blocks)), the selection
+/// runs there - the same ids. A decline (another geometry, no scratch or too little of it) runs the wide kernel as
+/// before. The scratch holds the candidates of the whole call for one launch a query slice; sized by
+/// qsa_block_topk_part_scratch_bytes(nq, max_blocks) it takes the call at once.
+void qsa_block_topk_ex(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                       const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, void* part_scratch,
+                       uint64_t part_scratch_bytes);
 /// The same ids on a thread-block cluster of 8, 4 or 2 CTAs per query (needs thread-block clusters). qsa_block_topk
 /// picks the widest cluster size that fits `nq` in one active wave on the current device (from
 /// cudaOccupancyMaxActiveClusters), falling back to one CTA per query above that. `cluster_size` 0 chooses the

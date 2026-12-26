@@ -1,6 +1,6 @@
-// tests/models/qwen4exp/kernels/qsa_topk_parity.cpp - the QSA top-k the engine dispatches (qsa_block_topk) and the prompt
-// path's partitioned select (qsa_block_topk_part) against the original kernel (qsa_block_topk_ref): the selected cells
-// must be identical (GPU, synthetic, no model).
+// tests/models/qwen4exp/kernels/qsa_topk_parity.cpp - the QSA top-k the engine dispatches (qsa_block_topk, whose routed
+// form qsa_block_topk_ex sends the wide calls to the prompt path's partitioned select qsa_block_topk_part) against the
+// original kernel (qsa_block_topk_ref): the selected cells must be identical (GPU, synthetic, no model).
 //
 // A case is a context under a capacity (the engine's --max-context; max_blocks = capacity / 4 + 2, and without an
 // active-block count the dispatch follows it), with consecutive queries at the context's end so that the tail block
@@ -8,10 +8,12 @@
 // tail block scored as any other (the rule's ties go to the lowest index), all equal below the tail block, rising
 // with the block index (the best blocks are the context's last: every merge of the partitioned select keeps its last
 // list) and one 4096-block partition above the others (its blocks are the selection).  The dispatch is called as a
-// decode window calls it (no block count) and as the prompt path does (with the call's largest block count); the
-// prompt path's call also runs the partitioned select, with the scratch of the whole call and with the scratch of
-// three queries (the call in slices), on every set that scores the tail block as the scorers do (far above the
-// others: the partitioned select keeps it without reading its score).  The kernels are also timed.
+// decode window calls it (no block count) and as the prompt path does (with the call's largest block count); on every
+// set that scores the tail block as the scorers do (far above the others: the partitioned select keeps it without
+// reading its score) both also run the partitioned select - the decode window's through the routed entry
+// (qsa_block_topk_ex) with the whole call's scratch, with three queries' (the call in slices) and with a scratch short
+// of one query's candidates (the wide kernel runs), the prompt path's call directly with the whole call's scratch and
+// with three queries', the last of which a scratch short of one query's candidates refuses.  The kernels are also timed.
 //
 // Usage: qsa_topk_parity --selftest
 //        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1]   (COUNT=0: no block count)
@@ -224,9 +226,13 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         }
     }
     const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
-    // the partitioned select's candidates: the whole call's, and three queries' (the call in slices)
-    const uint64_t part_bytes = counted ? k::qsa_block_topk_part_scratch_bytes(nq, active) : 0;
-    const uint64_t part_slice = counted ? k::qsa_block_topk_part_scratch_bytes(3, active) : 0;
+    // the partitioned select's candidates: the whole call's, and three queries' (the call in slices); a decode window's
+    // call passes no block count, so its scratch is sized for the capacity
+    const uint64_t part_bytes = counted ? k::qsa_block_topk_part_scratch_bytes(nq, active)
+                                        : k::qsa_block_topk_part_scratch_bytes(nq, max_blocks);
+    const uint64_t part_slice = counted ? k::qsa_block_topk_part_scratch_bytes(3, active)
+                                        : k::qsa_block_topk_part_scratch_bytes(3, max_blocks);
+    const uint64_t part_short = k::qsa_block_topk_part_scratch_bytes(1, max_blocks) - 8;
     int32_t *d_steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr, *ids_part = nullptr;
     float* d_scores = nullptr;
     void* d_part = nullptr;
@@ -288,6 +294,17 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
         ck(cudaMemcpy(b.data(), ids_new, b.size() * 4, cudaMemcpyDeviceToHost), "down");
         same_new[set] = matches(sc, b, "dispatched");
         same_part[set] = nq;
+        if (!counted && !require_cluster && part_bytes > 0) {
+            // the decode window's route must be the reference's cells: the whole call's scratch, three queries' (the
+            // call in slices) and a scratch short of one query's candidates (the wide kernel runs)
+            for (const uint64_t bytes : {part_bytes, part_slice, part_short}) {
+                ck(cudaMemset(ids_part, 0xff, a.size() * 4), "memset");
+                k::qsa_block_topk_ex(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, nullptr, -1, d_part, bytes);
+                ck(cudaDeviceSynchronize(), "sync");
+                ck(cudaMemcpy(c.data(), ids_part, c.size() * 4, cudaMemcpyDeviceToHost), "down");
+                same_part[set] = std::min(same_part[set], matches(sc, c, "partitioned"));
+            }
+        }
         if (counted) {
             // the whole call, then slices of three queries; both must be the reference's cells
             for (const uint64_t bytes : {part_bytes, part_slice}) {
@@ -329,6 +346,12 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
             ck(cudaMemcpy(single.data(), ids_part, single.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "download single");
             alone = alone && std::equal(single.begin(), single.end(), b.begin() + middle * cap);
         }
+        if (!counted && !require_cluster && part_bytes > 0) {
+            k::qsa_block_topk_ex(d_scores + middle * max_blocks, d_steps + middle * k::kStepCount,
+                                 1, max_blocks, cap, s, ids_part, nullptr, -1, d_part, part_bytes);
+            ck(cudaMemcpy(single.data(), ids_part, single.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "download single");
+            alone = alone && std::equal(single.begin(), single.end(), b.begin() + middle * cap);
+        }
         if (!alone) {
             std::fprintf(stderr, "Top-k changed with batch width or position: context %lld\n", (long long) ctx);
             failed = true;
@@ -352,9 +375,13 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     };
     const float t_ref = timed([&] { k::qsa_block_topk_ref(d_scores, d_steps, nq, max_blocks, cap, s, ids_ref, nullptr); });
     const float t_new = timed([&] { k::qsa_block_topk(d_scores, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active); });
-    const float t_part = counted ? timed([&] {
-        k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, d_part, part_bytes, nullptr, active);
-    }) : 0.0f;
+    const bool part_checked = !require_cluster && (counted || part_bytes > 0);
+    const float t_part = !part_checked ? 0.0f :
+        counted ? timed([&] {
+            k::qsa_block_topk_part(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, d_part, part_bytes, nullptr, active);
+        }) : timed([&] {   // the decode window's route: the routed entry over the capacity-sized scratch
+            k::qsa_block_topk_ex(d_scores, d_steps, nq, max_blocks, cap, s, ids_part, nullptr, -1, d_part, part_bytes);
+        });
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     free_buffers();
     bool ok = true;
@@ -362,15 +389,15 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
     for (int set = 0; set < kSets; ++set) {
         ok = ok && same_new[set] == nq && same_part[set] == nq;
         sets_line += std::string(set ? ", " : "") + set_names[set] + " " + std::to_string(same_new[set]);
-        if (counted) sets_line += "+" + std::to_string(same_part[set]);
+        if (part_checked) sets_line += "+" + std::to_string(same_part[set]);
         sets_line += "/" + std::to_string(nq);
     }
     std::printf("%s context %lld under a capacity of %lld (%lld blocks), %lld queries %s: reference %.3f ms, "
                 "dispatched %.3f ms (%.1fx)", ok ? "PASS" : "FAIL", (long long) ctx, (long long) capacity,
                 (long long) max_blocks, (long long) nq, counted ? "with their block count" : "without a block count",
                 t_ref, t_new, t_ref / t_new);
-    if (counted) std::printf(", partitioned %.3f ms (%.1fx)", t_part, t_ref / t_part);
-    std::printf("; identical ids (dispatched%s): %s\n", counted ? "+partitioned" : "", sets_line.c_str());
+    if (part_checked) std::printf(", partitioned %.3f ms (%.1fx)", t_part, t_ref / t_part);
+    std::printf("; identical ids (dispatched%s): %s\n", part_checked ? "+partitioned" : "", sets_line.c_str());
     return ok;
 }
 }  // namespace
@@ -399,6 +426,8 @@ int main(int argc, char** argv) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's
         }
+        for (const int64_t q : {1, 2})   // a decode window of one and two rows, at every capacity above
+            for (const auto& c : cases) ok = run_case(c[0], q, 3, c[1], false) && ok;
         for (const int64_t deep : {4194000, 4194400, 4300003}) ok = run_case(deep, 12, 3, 4300004, true) && ok;
         std::printf("%s\n", ok ? "qsa_topk_parity: PASS" : "qsa_topk_parity: FAIL");
         return ok ? 0 : 1;

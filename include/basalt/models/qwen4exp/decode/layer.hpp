@@ -444,6 +444,7 @@ struct QsaBuffers {
     float* attn32 = nullptr;
     uint8_t* attn_q8k = nullptr;
     float* attn_scratch = nullptr;   // split-K decode attention partials
+    void* topk_part = nullptr;       // qsa_block_topk_part's candidates for the one query
 };
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells);

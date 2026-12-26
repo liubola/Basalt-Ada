@@ -371,8 +371,9 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
     return topk_cluster_launch(scores, steps, nq, max_blocks, cap, s, ids, stream, cluster_size, false);
 }
 
-void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
+void qsa_block_topk_ex(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                       const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, void* part_scratch,
+                       uint64_t part_scratch_bytes) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else the same threads reading
     // them from memory; the same ids
     if (nq <= 0) return;
@@ -385,6 +386,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }
+    // past the register kernel's reach the partitioned select runs when the scratch takes a query's candidates (a
+    // captured decode has no active count: the capacity is the reach); the same ids. Its declines - another geometry
+    // or a scratch short of one query's candidates - run the wide kernel as before.
+    if (reach > fit && s.idx_top_k == 2048 && part_scratch != nullptr &&
+        part_scratch_bytes >= qsa_block_topk_part_scratch_bytes(1, reach) &&
+        qsa_block_topk_part(scores, steps, nq, max_blocks, cap, s, ids, part_scratch, part_scratch_bytes, stream,
+                            active_blocks))
+        return;
     if (s.idx_block != R || cap < qsa_selection_capacity(s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         core::end_engine(1);
@@ -398,6 +407,11 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk: %s", cudaGetErrorString(e)); core::end_engine(1); }
+}
+
+void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                    const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
+    qsa_block_topk_ex(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks, nullptr, 0);
 }
 
 

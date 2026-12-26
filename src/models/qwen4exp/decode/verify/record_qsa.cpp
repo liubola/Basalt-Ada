@@ -139,7 +139,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             }
             cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            qsa_block_topk_ex(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2], -1, v_.topk_part_,
+                              v_.topk_part_b_);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
@@ -147,7 +148,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
                              s, v_.scores_, v_.qs_[2], -1, true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+            qsa_block_topk_ex(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2], -1, v_.topk_part_,
+                              v_.topk_part_b_);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         if (kv_pair) {   // both in one launch
@@ -315,7 +317,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         if (!qsaf_wide) {   // else on the selection's branch
             qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+            qsa_block_topk_ex(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs, -1, v_.topk_part_,
+                              v_.topk_part_b_);
         }
         stamp(cur_step, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
@@ -343,8 +346,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                              v_.max_blocks_, s, v_.scores_, cs, -1, true);
         }
         PdlScope pt(pdl);   // after the scores kernel
-        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
-                       v_.sel_, cs);
+        qsa_block_topk_ex(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
+                          v_.sel_, cs, -1, v_.topk_part_, v_.topk_part_b_);
     }
     stamp(cur_step, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
