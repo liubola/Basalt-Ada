@@ -225,6 +225,9 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             to.state_a = from.state_a; to.state_b = from.state_b; to.state_c = from.state_c; to.state_d = from.state_d; to.state_e = from.state_e;
         };
         copy_state(state, img.live);
+        img.live.state_f = state.state_f;   // the drafter ring rides the state the match cuts at
+        img.live.state_f_from = state.state_f_from;
+        img.live.state_f_fp = state.state_f_fp;
         img.geometry = src.geometry;
         img.layer_lo = src.layer_lo;
         img.layer_hi = src.layer_hi;
@@ -332,16 +335,21 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             case kPle: return c.state_b;
             case kTails: return c.state_c;
             case kDead: return c.state_d;
+            case kDfRing: return c.state_f;
             default: return c.state_e;
         }
     };
     auto read_state = [&](size_t file, uint32_t index, ConversationCheckpoint& c) -> bool {
         uint8_t seen = 0;
         for (const Section& s : opened[file].tab) {
-            if (s.kind < kGdn || s.kind > kBlockPos || s.index != index) continue;
+            if (s.kind != kDfRing && (s.kind < kGdn || s.kind > kBlockPos || s.index != index)) continue;
             const uint8_t bit = (uint8_t) (1u << (s.kind - kGdn));
             if (seen & bit) return false;
             seen |= bit;
+            if (s.kind == kDfRing) {   // the rings' floor and fingerprint ride the section's meta
+                c.state_f_from = s.meta[0];
+                c.state_f_fp = (uint64_t) s.meta[1];
+            }
             CheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
             parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) {

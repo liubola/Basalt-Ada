@@ -38,6 +38,22 @@ bool fail(std::string& error, const char* message) {
     return false;
 }
 
+// the drafter's rings ride the live end of a snapshot: the session captured them (ModelSession::capture_draft_rings),
+// the caller puts them back (ModelSession::restore_draft_rings)
+void snapshot_take_rings(ConversationCheckpoint& live, const ConversationCheckpoint* rings) {
+    if (rings == nullptr || rings->state_f.empty() || rings->state_f_from < 0) return;
+    live.state_f = rings->state_f;
+    live.state_f_from = rings->state_f_from;
+    live.state_f_fp = rings->state_f_fp;
+}
+
+void snapshot_give_rings(const SavedConversation& image, ConversationCheckpoint* rings) {
+    if (rings == nullptr || image.live.state_f.empty() || image.live.state_f_from < 0) return;
+    rings->state_f = image.live.state_f;
+    rings->state_f_from = image.live.state_f_from;
+    rings->state_f_fp = image.live.state_f_fp;
+}
+
 bool sync(std::string& error) {
     const auto status = cudaDeviceSynchronize();
     if (status == cudaSuccess) return true;
@@ -375,7 +391,8 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view,
                                 const SessionState& ss, const ModelGeometry& g,
                                 const QsaState* draft, std::string& error,
-                                ConversationKvReuse reuse, size_t* reused_bytes) {
+                                ConversationKvReuse reuse, size_t* reused_bytes,
+                                const ConversationCheckpoint* rings) {
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
     // Build into a new object so a failure cannot publish a partial snapshot.
@@ -397,6 +414,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
                                        std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
+    snapshot_take_rings(captured.live, rings);
     image = std::move(captured);
     return true;
 }
@@ -454,7 +472,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& ss,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error,
-                                                   ConversationKvRead* kv) {
+                                                   ConversationKvRead* kv, ConversationCheckpoint* rings) {
     if (!conversation_snapshot_validate(image, ss, g, draft, error, kv)) return ConversationRestore::invalid;
     if (!sync(error)) return ConversationRestore::transfer_failed;
     const int64_t upto = (int64_t) image.live.ids.size();
@@ -465,6 +483,7 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
         if (!conversation_kv_restore(*kv, targets, g, upto, error) ||
             !conversation_checkpoint_restore(image.live, ss, g, error))
             return ConversationRestore::transfer_failed;
+        snapshot_give_rings(image, rings);
         return ConversationRestore::restored;
     }
     for (size_t j = 0; j < owned_qsa(ss); ++j)
@@ -472,6 +491,7 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
             return ConversationRestore::transfer_failed;
     if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+    snapshot_give_rings(image, rings);
     return ConversationRestore::restored;
 }
 

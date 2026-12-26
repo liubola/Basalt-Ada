@@ -44,7 +44,8 @@ struct ConversationCheckpoint {
     /// The model's running state, its parts as the model names them.
     CheckpointBytes state_a, state_b, state_c, state_d, state_e;
     /// The model drafter's tap rings (their bytes, floor and config fingerprint), kept only by the newest checkpoint
-    /// of the session that took it: a mount puts them back, anything older drops them. Not stored by the disk tier.
+    /// of the session that took it: a mount puts them back, anything older drops them. The disk tier stores them
+    /// with the state that holds them.
     CheckpointBytes state_f;
     int64_t state_f_from = -1;   ///< the rings' floor; -1: none captured
     uint64_t state_f_fp = 0;     ///< the drafter config's fingerprint

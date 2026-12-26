@@ -679,6 +679,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     for (const ConversationCheckpoint* c : img.checkpoints) {
         Srcs srcs;
         add_state(srcs, state_bytes(*c), 0);
+        add_ring(srcs, c, 0);
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kStateFile;
@@ -704,7 +705,10 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     bool live_checked = false;   // a checkpoint at the live end: its state file holds the live state
     for (const ConversationCheckpoint* c : img.checkpoints)
         live_checked = live_checked || (int64_t) c->ids.size() == n_ids;
-    if (!live_checked) add_state(srcs, img.live, kLive);
+    if (!live_checked) {
+        add_state(srcs, img.live, kLive);
+        add_ring(srcs, img.live_ring, kLive);
+    }
     for (size_t j = 0; j < img.checkpoints.size(); ++j) {
         Section& s = add(srcs, kCheck, (uint32_t) j, 0);
         s.meta[0] = (int64_t) img.checkpoints[j]->ids.size();

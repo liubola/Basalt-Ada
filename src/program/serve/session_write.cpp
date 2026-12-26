@@ -75,6 +75,11 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     }
     image.checkpoints = cks;
     image.adapter = adapter;
+    // the drafter's rings ride the live end of the image; a model without them keeps none
+    if (const basalt::model::Result r2 = session().capture_draft_rings(image.live.state_f, image.live.state_f_from,
+                                                                       image.live.state_f_fp);
+        !r2.ok() || image.live.state_f_from < 0)
+        image.live.drop_rings();
     return true;
 }
 
@@ -114,6 +119,11 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
             e = r.message;
             return false;
         }
+        // the drafter's rings ride the live end; a model without them keeps none
+        if (const basalt::model::Result rr = session().capture_draft_rings(head.live.state_f, head.live.state_f_from,
+                                                                           head.live.state_f_fp);
+            !rr.ok() || head.live.state_f_from < 0)
+            head.live.drop_rings();
         basalt::core::ConversationSource src = basalt::core::conversation_image_source(head);
         src.ids = &ids;
         src.imgs = &imgs;

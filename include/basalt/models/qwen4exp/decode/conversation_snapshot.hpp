@@ -114,6 +114,8 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
 // the uniquely owned reusable buffers, including on failure.
 // Caller admits the estimate before invoking capture. Allocation failures propagate
 // to the RAM policy; the active session is never modified by capture.
+// With `rings`, a checkpoint whose drafter rings are kept (ConversationCheckpoint::state_f, as the session's
+// capture_draft_rings captured them) rides the image's live end; a null or empty one keeps none.
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view,
                                 const SessionState& session, const ModelGeometry& g,
                                 const QsaState& draft, std::string& error,
@@ -138,15 +140,19 @@ bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const
                                          size_t& bytes, std::string& error);
 bool conversation_snapshot_save(SavedConversation& image, const ConversationView& view, const SessionState& session,
                                 const ModelGeometry& g, const QsaState* draft, std::string& error,
-                                ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr);
+                                ConversationKvReuse reuse = {}, size_t* reused_bytes = nullptr,
+                                const ConversationCheckpoint* rings = nullptr);
 // With `kv`, the image's K/V was left where a disk read found it (ConversationStore::load): validate checks its
 // sizes and restore reads it into the session's buffers.  A failed read is a transfer failure.
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState* draft, std::string& error,
                                     const ConversationKvRead* kv = nullptr);
+// With `rings`, the image's live end's drafter rings (a checkpoint's state_f) are copied there for the caller to
+// put back into the session (ModelSession::restore_draft_rings); the restore itself leaves the drafter alone.
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
                                                    const ModelGeometry& g, const QsaState* draft, std::string& error,
-                                                   ConversationKvRead* kv = nullptr);
+                                                   ConversationKvRead* kv = nullptr,
+                                                   ConversationCheckpoint* rings = nullptr);
 // What a save would capture, left where it is: the tokens, pictures and checkpoints by reference (what `view` refers
 // to outlives `out`), the running state and the K/V as readers of the session's buffers, for a write to the disk tier
 // a buffer at a time.  Synchronizes the device; the session's state stays unchanged while `out` is read, on the

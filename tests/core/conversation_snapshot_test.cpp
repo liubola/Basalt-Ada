@@ -362,6 +362,13 @@ void full_session(int fmt, int mode, int experts) {
         const std::vector<ConversationCheckpoint> none;   // no checkpoint: the live state is stored
         auto disk_checks=checkpoints;
         disk_checks.push_back(a.live);
+        std::vector<uint8_t> ring(16);
+        for (size_t i=0;i<ring.size();++i) ring[i]=(uint8_t)(i*17+5);
+        if (with_checks) {   // the newest checkpoint's drafter ring rides its state file
+            disk_checks.back().state_f.assign(ring.begin(),ring.end());
+            disk_checks.back().state_f_from=7;
+            disk_checks.back().state_f_fp=0x9e3779b97f4a7c15ull;
+        }
         const ConversationView flat{ids,images,with_checks?disk_checks:none,0};
         SavedConversation whole;
         check(conversation_snapshot_save(whole,flat,ss,g,draft.state,err),"capture A for the disk tier");
@@ -387,6 +394,13 @@ void full_session(int fmt, int mode, int experts) {
             check(m.tokens==(int64_t)ids.size(),"the written conversation matches");
             SavedConversation loaded;
             check(direct.load(m,loaded,err),"whole-image read of the session's write");
+            if (with_checks)
+                check(loaded.live.state_f.size()==ring.size() && std::equal(loaded.live.state_f.begin(),loaded.live.state_f.end(),ring.begin()) &&
+                      loaded.live.state_f_from==7 && loaded.live.state_f_fp==0x9e3779b97f4a7c15ull,
+                      "the newest checkpoint's drafter ring reads back byte for byte with its floor and fingerprint");
+            else
+                check(loaded.live.state_f.empty() && loaded.live.state_f_from==-1 && loaded.live.state_f_fp==0,
+                      "a write without rings reads back with none");
             check(conversation_snapshot_restore(b,ss,g,draft.state,err)==ConversationRestore::restored,"restore B over it");
             check(conversation_snapshot_restore(loaded,ss,g,draft.state,err)==ConversationRestore::restored,
                   "restore the session's write through the whole-image read");
@@ -410,8 +424,28 @@ void full_session(int fmt, int mode, int experts) {
             check(conversation_kv_verify(whole.kv.back(),draft.state,g,(int64_t)ids.size(),false,fingerprint,err),
                   "the draft ring's resident pages refilled from the restored pool");
         }
-        const auto qf=take_dir(base+"-q"),df=take_dir(base+"-d");
+        if (!with_checks) {   // the live end's ring, with no checkpoint at it: stored beside the live state
+            SavedConversation ringed(whole);
+            ringed.live.state_f.assign(ring.begin(),ring.end());
+            ringed.live.state_f_from=13;
+            ringed.live.state_f_fp=0x9e3779b97f4a7c15ull;
+            ConversationStore live_store;
+            live_store.set_row_cells(qsa_real_shapes().idx_block);
+            check(live_store.open(base+"-r",9,1ull<<30,err),"open the live-ring store");
+            check(live_store.put(std::move(ringed),1ull<<30),"queue the image with a live ring");
+            live_store.flush();
+            std::vector<int32_t> p2=ids; p2.push_back(1);
+            const auto m2=live_store.best(p2.data(),p2.size(),images,0);
+            check(m2.tokens==(int64_t)ids.size(),"the live-ring conversation matches");
+            SavedConversation live_back;
+            check(live_store.load(m2,live_back,err),"read the image with its live ring");
+            check(live_back.live.state_f.size()==ring.size() && std::equal(live_back.live.state_f.begin(),live_back.live.state_f.end(),ring.begin()) &&
+                  live_back.live.state_f_from==13 && live_back.live.state_f_fp==0x9e3779b97f4a7c15ull,
+                  "the live end's drafter ring reads back byte for byte with its floor and fingerprint");
+        }
+        const auto qf=take_dir(base+"-q"),df=take_dir(base+"-d"),rf=take_dir(base+"-r");
         check(!qf.empty() && qf==df,"the session's write leaves the queued capture's files byte for byte");
+        check(with_checks || !rf.empty(),"the live-ring store leaves its files");
     }
     for (int64_t dirty : {65, 3, 0}) {
         check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore growth fixture base");

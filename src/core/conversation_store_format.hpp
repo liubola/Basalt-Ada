@@ -49,6 +49,7 @@ enum FileKind : uint32_t { kConversationFile = 0, kBlockFile = 1, kStateFile = 2
 enum Kind : uint32_t {
     kIds = 1, kImgs = 2, kCheck = 3, kRefs = 4,
     kGdn = 10, kPle = 11, kTails = 12, kDead = 13, kBlockPos = 14,
+    kDfRing = 15,
     kKvHead = 20, kK = 21, kV = 22, kKs = 23, kVs = 24, kPooled = 25, kKvRate = 26,
 };
 
@@ -183,6 +184,9 @@ uint64_t state_size(const ConversationCheckpoint& c);
 ConversationSource image_source(const SavedConversation& img);
 
 void add_state(Srcs& v, const std::array<ConversationBytes, 5>& state, uint32_t index);
+
+// a checkpoint's drafter rings, when it kept any: their bytes with the floor and the fingerprint in the section's meta
+void add_ring(Srcs& v, const ConversationCheckpoint* c, uint32_t index);
 
 // the table of `srcs` with each section's first block hash; the number of block hashes
 uint64_t number_blocks(Srcs& srcs);

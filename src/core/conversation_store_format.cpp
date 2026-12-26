@@ -271,6 +271,7 @@ ConversationSource image_source(const SavedConversation& img) {
     s.imgs = &img.live.imgs;
     for (const auto& c : img.checkpoints) s.checkpoints.push_back(&c);
     s.live = state_bytes(img.live);
+    s.live_ring = img.live.state_f.empty() ? nullptr : &img.live;
     for (const ConversationKv& kv : img.kv) {
         ConversationKvSource k;
         k.format = kv.format;
@@ -290,6 +291,13 @@ ConversationSource image_source(const SavedConversation& img) {
 
 void add_state(Srcs& v, const std::array<ConversationBytes, 5>& state, uint32_t index) {
     for (int k = 0; k < 5; ++k) add(v, kGdn + k, index, state[(size_t) k].size, state[(size_t) k]);
+}
+
+void add_ring(Srcs& v, const ConversationCheckpoint* c, uint32_t index) {
+    if (c == nullptr || c->state_f.empty()) return;
+    Section& s = add(v, kDfRing, index, c->state_f.size(), host_bytes(c->state_f.data(), c->state_f.size()));
+    s.meta[0] = c->state_f_from;
+    s.meta[1] = (int64_t) c->state_f_fp;
 }
 
 // the table of `srcs` with each section's first block hash; the number of block hashes
