@@ -29,6 +29,7 @@
 #include "qsa_select_seg.cuh"
 #include "qsa_select_cluster.cuh"
 #include "qsa_select_entry.cuh"
+#include "qsa_select_fused.cuh"
 #include "qsa_select_two_pass.cuh"
 
 namespace basalt::kernels {

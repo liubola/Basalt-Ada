@@ -32,6 +32,13 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
                       bool skip_identity = false);   ///< nothing written when every query's selection is the identity
                                                      ///< (n_kv <= width: the top-k reads no score)
 
+/// One query's scores and top-k in a single launch: the rg kernel's scores and the register kernel's selection
+/// (the same ids), bitwise, while the capacity fits the fused block; false for any other call, and the caller
+/// runs `qsa_block_scores` plus `qsa_block_topk` as before.
+bool qsa_block_scores_topk(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx,
+                           const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s,
+                           float* scores, int32_t* ids, void* stream);
+
 /// qsa_block_scores for a 256-wide indexer head (Qwen4-MoE): the same scores, a lane holding eight dimensions; qsa_block_scores
 /// and qsa_block_scores_seg call it for that geometry.
 void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
