@@ -156,8 +156,8 @@ if ((!w_attnk->native_data && w_attnk->kind != WeightKind::Bf16InF32) ||
         int32_t* m_pos = nullptr;
         if (cudaHostGetDevicePointer((void**) &m_step, st.host_step, 0) == cudaSuccess &&
             cudaHostGetDevicePointer((void**) &m_pos, st.host_pos, 0) == cudaSuccess) {
-            basalt::kernels::copy_i32_from_mapped(st.step, m_step, basalt::kernels::kStepCount, stream);
-            basalt::kernels::copy_i32_from_mapped(st.pos_dev, m_pos, g.n_head, stream);
+            basalt::kernels::copy_i32x3_from_mapped(st.step, m_step, basalt::kernels::kStepCount, st.pos_dev, m_pos,
+                                                    g.n_head, nullptr, nullptr, 0, stream);
         } else
         if (cudaMemcpyAsync(st.step, st.host_step, qsa_step_bytes(), cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(st.pos_dev, st.host_pos, (size_t) g.n_head * 4, cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "qsa_layer: the step-state upload failed";            return false;        }    }
 // ---- 3. the indexer's RAW key: appended before any norm, pooled later once per block
