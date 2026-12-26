@@ -141,8 +141,7 @@ if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF
 if ((!w_attnk->native_data && w_attnk->kind != WeightKind::Bf16InF32) ||
     (!w_attnv->native_data && w_attnv->kind != WeightKind::Bf16InF32) ||
     (!w_attnq->native_data && w_attnq->kind != WeightKind::Bf16InF32)) {
-        quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
-        quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
+        quantize_q8_K_q8_0(x, b.x_q8k, b.x_q8_0, g.n_embd, stream);
     }
 // ---- 2. the step state: ONE H2D carries every per-token count the kernels need.  Nothing below passes a
 // per-token scalar as an argument, which is what keeps this layer capturable.
@@ -253,12 +252,13 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
 // sigmoid/multiply arithmetic and uses Q8_1 for the native quantized projection.
 // The canonical fallback retains its prior FP64 gate and Q8_K projection.
 try {
-    native_qsa_gate_apply(b.attn, b.q_full, b.attn32, (int) g.n_head, (int) g.head_dim, stream);
+    native_qsa_gate_apply_q8_1(b.attn, b.q_full, b.attn32, w_attno->native_data ? w_attno->native_q8_1 : nullptr,
+                               (int) g.n_head, (int) g.head_dim, stream);
 } catch (const std::exception& error) { err = v.name("qsa_gate") + ": " + error.what(); return false; }
     if (!w_attno->native_data) quantize_q8_K(b.attn32, b.attn_q8k, g.n_head * g.head_dim, stream);
     if (w_attno->native_data) {
     if (!gemv_quantized(*w_attno, p_o, f_o, nullptr, b.attn_q8k, out,
-        g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32)) return false;
+        g.n_head * g.head_dim, g.n_embd, v.name("attn_output.weight"), stream, err, b.attn32, true)) return false;
 } else {
     s_gemv_q8k_split(b.attn_q8k, p_o.codes, p_o.scales, p_o.offset, out,
                     g.n_head * g.head_dim, g.n_embd, f_o, stream);

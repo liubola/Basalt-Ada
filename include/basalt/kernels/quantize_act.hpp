@@ -52,6 +52,12 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);
 // exact ties on purpose.
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream);
 
+// Both images of the SAME activation in one launch: the block_q8_K bytes and the block_q8_0 bytes that
+// `quantize_q8_K` and `quantize_q8_0` write, each block with its own kernel's loops and arithmetic - the same
+// bytes as the two separate calls.  n must be a multiple of 256 (which implies a multiple of 32).  `stream` may
+// be null, in which case the call synchronises.
+void quantize_q8_K_q8_0(const float* x, uint8_t* q8k_blocks, uint8_t* q80_blocks, int64_t n, void* stream);
+
 // The inverse: each element becomes `d * qs[j]`, with `d = 1/iscale` stored as f32.
 void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream);
 

@@ -194,6 +194,84 @@ __global__ void dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* _
     for (int i = 0; i < QK_K; ++i) out[i] = (float) qs[i] * d;
 }
 
+// Both images of the same 256 values in one thread: the q8_K block and the eight q8_0 blocks covering it, each
+// with its own kernel's loops, byte for byte the separate calls' output.
+__global__ void quantize_q8_K_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ q8k_blocks,
+                                          uint8_t* __restrict__ q80_blocks, long long n_blocks) {
+    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= n_blocks) return;
+    const float* xb = x + b * QK_K;
+    uint8_t* out = q8k_blocks + b * Q8K_BYTES;
+    float* d = (float*) out;
+    int8_t* qs = (int8_t*) (out + 4);
+    int16_t* bsums = (int16_t*) (out + 4 + QK_K);
+
+    // `max` is the SIGNED value at the largest magnitude position, and the comparison is STRICTLY greater,
+    // so a tie keeps the FIRST maximum - which is what `np.argmax` does in the reference transcription too.
+    float max = 0.0f, amax = 0.0f;
+    for (int j = 0; j < QK_K; ++j) {
+        const float ax = fabsf(xb[j]);
+        if (ax > amax) {
+            amax = ax;
+            max = xb[j];
+        }
+    }
+    if (amax == 0.0f) {
+        // ggml writes d = 0 and zeroes qs, then `continue`s - which LEAVES bsums UNWRITTEN.  A zeroed block
+        // and an untouched one are indistinguishable to the dot product, but not to a byte comparison, so
+        // this zeroes bsums as well and the parity test's reference does the same.  Recorded because it is a
+        // deliberate divergence from the letter of the source.
+        *d = 0.0f;
+        for (int j = 0; j < QK_K; ++j) qs[j] = 0;
+        for (int j = 0; j < QK_K / 16; ++j) bsums[j] = 0;
+    } else {
+        const float iscale = -127.0f / max;          // -127, NOT -128; see the header
+        for (int j = 0; j < QK_K; ++j) {
+            // `__fmul_rn`, NOT `iscale * xb[j]`.  ggml computes the product, ROUNDS IT TO F32, and then adds
+            // 12582912.0f inside `nearest_int`.  Written as a plain expression, nvcc CONTRACTS the multiply into
+            // the add as an FMA - which is a more accurate product but not the same one, and it flips the result
+            // wherever the true product sits just off a .5 boundary.  The first version of this kernel differed
+            // from the reference in 1 element of 524,288 for exactly this reason, and `__fmul_rn` pins the
+            // rounding step the source actually performs.
+            const int v = nearest_int_dev(__fmul_rn(iscale, xb[j]));
+            qs[j] = (int8_t) min(127, v);            // MIN only - the source has no lower clamp
+        }
+        for (int j = 0; j < QK_K / 16; ++j) {
+            int sum = 0;
+            for (int ii = 0; ii < 16; ++ii) sum += qs[j * 16 + ii];
+            bsums[j] = (int16_t) sum;
+        }
+        *d = 1.0f / iscale;
+    }
+    for (int kk = 0; kk < QK_K / QK8_0; ++kk) {
+        const float* xb8 = xb + kk * QK8_0;
+        uint8_t* out8 = q80_blocks + (b * (QK_K / QK8_0) + kk) * 34;   // { fp16 d ; int8 qs[32] }
+        float amax8 = 0.0f;
+        for (int i = 0; i < QK8_0; ++i) amax8 = fmaxf(amax8, fabsf(xb8[i]));
+        if (amax8 == 0.0f) {
+            // ggml leaves the block zeroed: d = 0 and every q = 0.  Writing the fp16 zero explicitly rather than
+            // skipping keeps the block layout deterministic for the byte comparison.
+            const uint16_t zb = f16_from_f32(0.0f);
+            out8[0] = (uint8_t) (zb & 0xFF);
+            out8[1] = (uint8_t) (zb >> 8);
+            for (int i = 0; i < QK8_0; ++i) out8[2 + i] = 0;
+            continue;
+        }
+        const float d32 = amax8 / 127.0f;
+        const uint16_t d16bits = f16_from_f32(d32);
+        out8[0] = (uint8_t) (d16bits & 0xFF);
+        out8[1] = (uint8_t) (d16bits >> 8);
+
+        // double division, matching the reference exactly (subtlety 2)
+        for (int i = 0; i < QK8_0; ++i) {
+            double q = rint((double) xb8[i] / (double) d32);
+            if (q > 127.0) q = 127.0;
+            if (q < -128.0) q = -128.0;
+            out8[2 + i] = (uint8_t) (int8_t) q;
+        }
+    }
+}
+
 }  // namespace
 
 void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
@@ -265,6 +343,24 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "quantize_q8_K launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) cudaDeviceSynchronize();
+}
+
+void quantize_q8_K_q8_0(const float* x, uint8_t* q8k_blocks, uint8_t* q80_blocks, int64_t n, void* stream) {
+    if (n <= 0) return;
+    if (n % QK_K != 0) {
+        basalt::log::error("basalt", "quantize_q8_K_q8_0: n %lld is not a multiple of %d", (long long) n, QK_K);
+        std::exit(1);
+    }
+    const long long nb = n / QK_K;
+    const int threads = 64;
+    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
+    quantize_q8_K_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, q8k_blocks, q80_blocks, nb);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "quantize_q8_K_q8_0 launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();

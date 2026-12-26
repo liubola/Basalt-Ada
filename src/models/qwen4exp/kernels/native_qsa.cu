@@ -24,6 +24,7 @@
 
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
@@ -129,6 +130,35 @@ __global__ void gate(const float* attn, const float* __restrict__ q_full, float*
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
     output[i] = attn[i] * sigmoid;
 }
+// The gate's arithmetic with native_quantize_q8_1_kernel's block epilogue: the q8_1 block is this warp's 32
+// values (the same element-to-thread mapping, the same shfl trees), and the gated value is written once and
+// quantized from the register it lives in.  Q81Out is native_mmvq's Q81Block layout.
+__device__ __forceinline__ float warp_max32(float value) {
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1)
+        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset, 32));
+    return value;
+}
+struct Q81Out {
+    half2 ds;
+    int8_t qs[32];
+};
+__global__ void gate_q8_1(const float* attn, const float* __restrict__ q_full, float* output, Q81Out* q8,
+                          int n_head, int head_dim) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= std::size_t(n_head) * head_dim) return;   // a multiple of 32: only whole warps return
+    const std::size_t head = i / head_dim, channel = i % head_dim;
+    const float raw = q_full[head * 2 * head_dim + head_dim + channel];
+    const float sigmoid = 1.0f / (1.0f + expf(-raw));
+    const float xi = attn[i] * sigmoid;
+    output[i] = xi;
+    const float amax = warp_max32(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    q8[i / 32].qs[i % 32] = q;
+    if (i % 32 == 0) q8[i / 32].ds = q8_1_ds(d, sum);
+}
 std::size_t elements(int cols, int rows) {
     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
         basalt::throw_invalid("native QSA requires positive bounded dimensions");
@@ -205,6 +235,16 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     const auto count = elements(head_dim, n_head);
     buffers(attn, count * 4, q_full, count * 8, output, stream);
     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+    check_launch();
+}
+void native_qsa_gate_apply_q8_1(const float* attn, const float* q_full, float* output, void* q8_1,
+                                int n_head, int head_dim, void* stream) {
+    const auto count = elements(head_dim, n_head);
+    if (!q8_1 || reinterpret_cast<std::uintptr_t>(q8_1) % 4)
+        throw std::invalid_argument("native QSA requires a four-byte-aligned q8_1 scratch");
+    buffers(attn, count * 4, q_full, count * 8, output, stream);
+    gate_q8_1<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output,
+                                                                                           static_cast<Q81Out*>(q8_1), n_head, head_dim);
     check_launch();
 }
 } // namespace basalt::kernels

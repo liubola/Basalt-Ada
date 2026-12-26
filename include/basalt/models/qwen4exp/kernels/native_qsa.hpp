@@ -31,4 +31,10 @@ void native_qsa_rms_norm_rope(const float* input, const float* gamma, float* out
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream);
 
+// The same gate, and the gated values quantized to the caller's q8_1 scratch in the same launch: the bytes of
+// `native_quantize_q8_1` over the gated row (n_head*head_dim floats, one column), so the projection's own
+// quantize pass is skipped (its `x_q8_1_ready`).  q8_1 holds n_head*head_dim/32 `Q81Block`s.
+void native_qsa_gate_apply_q8_1(const float* attn, const float* q_full, float* output, void* q8_1,
+                                int n_head, int head_dim, void* stream);
+
 } // namespace basalt::kernels
