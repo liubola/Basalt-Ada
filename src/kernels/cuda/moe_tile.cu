@@ -293,7 +293,7 @@ template<int K, int T, int R, int S> using Nv = xt::Cfg<xt::kNvfp4, K, T, R, S>;
 template<int H>
 void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h,
                    cudaStream_t s) {
-    constexpr int kNvDeep = 40;
+    constexpr int kNvDeep = 8;
     launch_rows_f16(x, rows, H, xh, s);
     if (p.pairs < kNvDeep) cp_gate_up_one<Nv<H, 8, 64, 3>, xt::kNvfp4, H>(e, p, xh, h, s);
     else if (p.pairs < kMxMid) cp_gate_up_one<Nv<H, 8, 64, 8>, xt::kNvfp4, H>(e, p, xh, h, s);
