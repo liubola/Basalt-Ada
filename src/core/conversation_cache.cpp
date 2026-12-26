@@ -6,7 +6,7 @@ namespace basalt::core {
 size_t ConversationCheckpoint::bytes() const {
     size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
            state_a.capacity() + state_b.capacity() + state_c.capacity() + state_d.capacity() + state_e.capacity() +
-           stage_parts.capacity() * sizeof(ConversationCheckpoint);
+           state_f.capacity() + stage_parts.capacity() * sizeof(ConversationCheckpoint);
     for (const auto& part : stage_parts) n += part.bytes();
     return n;
 }

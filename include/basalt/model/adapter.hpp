@@ -7,6 +7,7 @@
 
 #include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
@@ -522,6 +523,18 @@ public:
     /// A restore is about to write the regions of running_state(pos, false): called before that call and before the first
     /// copy.  Sizing alone (running_state without this) writes nothing.  Until running_restored the state is the restore's.
     virtual Result running_restore_begin(int64_t pos);
+    /// The drafter's tap rings of this session's slot, as their bytes, floor and config fingerprint, into a checkpoint
+    /// (ConversationCheckpoint::state_f); an empty `rings` keeps none. NotImplemented: the model's drafter keeps none.
+    virtual Result capture_draft_rings(core::CheckpointBytes& rings, int64_t& floor, uint64_t& fp) {
+        (void) rings; (void) floor; (void) fp;
+        return {Status::NotImplemented, "this model's drafter keeps no checkpointed rings"};
+    }
+    /// A checkpoint's drafter rings back into this session's slot, after running_restored. A refusal (another
+    /// fingerprint or shape) only loses the warm drafter: the rings stay as they are, the drafter at its own floor.
+    virtual Result restore_draft_rings(const uint8_t* rings, size_t bytes, int64_t floor, uint64_t fp) {
+        (void) rings; (void) bytes; (void) floor; (void) fp;
+        return {};
+    }
     /// The positional state below `positions`, one entry per layer that holds any, in the store's K/V form: a layer's
     /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.

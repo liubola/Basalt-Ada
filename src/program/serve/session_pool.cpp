@@ -6,8 +6,10 @@
 
 namespace basalt::program::serve {
 
-/// A checkpoint's or a parked conversation's running state back into the session.
-basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
+/// A checkpoint's or a parked conversation's running state back into the session; `rings`, when given, puts the
+/// checkpoint's drafter rings back too (a refusal only loses the warm drafter).
+basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos,
+                                                           const ConvCheckpoint* rings) {
     basalt::core::RunningState rs;
     if (const basalt::model::Result r = session().running_restore_begin(pos); !r.ok()) return r;
     if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
@@ -33,6 +35,9 @@ basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::C
         skip += basalt::core::RunningState::sum(later.regions);
         ++fi;
     }
+    if (rings != nullptr && rings->state_f_from >= 0 && !rings->state_f.empty())
+        (void) session().restore_draft_rings(rings->state_f.data(), rings->state_f.size(), rings->state_f_from,
+                                             rings->state_f_fp);
     return session().running_restored(pos, from.data());
 }
 

@@ -28,6 +28,7 @@
 
 #include "basalt/kernels/q8_mma.hpp"
 
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -143,6 +144,16 @@ public:
     void forget_before(int sess, int64_t pos);
     /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
     void skip_prompt_gap(int sess, int64_t tail);
+    /// The session's ring floor (its rings' lowest held position); -1 for a session the drafter does not hold.
+    int64_t rings_from(int sess);
+    /// The session's whole ring set into `out`, its floor into `floor`; waits for the commits in flight first. False
+    /// when the session holds no rings.
+    bool capture_rings(int sess, CheckpointBytes& out, int64_t& floor, std::string& err);
+    /// A captured ring set back into session `sess`'s rings, its floor raised to `floor`: false (another fingerprint,
+    /// wrong size, unknown session) leaves the rings as they were.
+    bool restore_rings(int sess, const uint8_t* bytes, size_t n, int64_t floor, uint64_t fp, std::string& err);
+    /// The fingerprint a capture carries: the shapes its bytes answer to. restore_rings refuses another one.
+    static uint64_t ring_fingerprint(const Dflash2Config& c);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     /// The device bytes `bind` allocates after a `load` of this config, draft vocabulary and `sessions`, for a head of this

@@ -151,6 +151,63 @@ void Dflash2Drafter::note_prompt(const int32_t* ids, int64_t n) {
     vocab_map_.note_prompt(ids, n);
 }
 
+int64_t Dflash2Drafter::rings_from(int sess) {
+    if (sess < 0 || (size_t) sess >= from_.size()) return -1;
+    std::lock_guard<std::mutex> guard(from_mu_);
+    return from_[(size_t) sess];
+}
+
+uint64_t Dflash2Drafter::ring_fingerprint(const Dflash2Config& c) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+    mix((uint64_t) c.layers);
+    mix((uint64_t) c.window);
+    mix((uint64_t) c.n_kv);
+    mix((uint64_t) c.head_dim);
+    mix((uint64_t) ring_cells(c));
+    return h;
+}
+
+bool Dflash2Drafter::capture_rings(int sess, CheckpointBytes& out, int64_t& floor, std::string& err) {
+    if (!has_rings(sess)) {
+        err = "dflash2: a capture for a session without its rings";
+        return false;
+    }
+    // the commits in flight settle first: the bytes must be what the next draft would read
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("dflash2: a ring capture: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    out.resize((size_t) ring_set_bytes());
+    if (cudaMemcpy(out.data(), rings_[(size_t) sess][0].k, out.size(), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        err = std::string("dflash2: a ring capture: ") + cudaGetErrorString(cudaGetLastError());
+        out.clear();
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(from_mu_);
+    floor = from_[(size_t) sess];
+    return true;
+}
+
+bool Dflash2Drafter::restore_rings(int sess, const uint8_t* bytes, size_t n, int64_t floor, uint64_t fp,
+                                   std::string& err) {
+    if (sess < 0 || (size_t) sess >= rings_.size() || !has_rings(sess)) {
+        err = "dflash2: a restore for a session without its rings";
+        return false;
+    }
+    if (n != (size_t) ring_set_bytes() || fp != ring_fingerprint(c_)) {
+        err = "dflash2: a captured ring set of another shape";
+        return false;
+    }
+    if (cudaMemcpy(rings_[(size_t) sess][0].k, bytes, n, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = std::string("dflash2: a ring restore: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    std::lock_guard<std::mutex> guard(from_mu_);
+    from_[(size_t) sess] = std::max<int64_t>(floor, 0);
+    return true;
+}
+
 void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act,
                           int T, const kernels::wgemm::Workspace& ws, cudaStream_t s, kernels::q8mma::Table table) const {
     if (w[0]->fmt == wg::Format::Q8 && kernels::q8mma::takes(table, K, T)) {

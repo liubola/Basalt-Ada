@@ -697,6 +697,30 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
     return {};
 }
 
+// a slot's drafter rings into a checkpoint, with the fingerprint its bytes answer to; none held: empty rings
+bool Engine::slot_capture_rings(int b, basalt::core::CheckpointBytes& rings, int64_t& floor, uint64_t& fp,
+                                std::string& e) {
+    floor = -1;
+    fp = 0;
+    if (!df_on || !dflash2.on() || !dflash2.has_rings(b)) return true;
+    if (!dflash2.capture_rings(b, rings, floor, e)) return false;
+    fp = basalt::core::Dflash2Drafter::ring_fingerprint(dflash2.config());
+    return true;
+}
+
+// a checkpoint's drafter rings back into the slot; a refusal (another drafter shape) only loses the warm drafter
+bool Engine::slot_restore_rings(int b, const uint8_t* rings, size_t bytes, int64_t floor, uint64_t fp, std::string& e) {
+    if (!df_on || floor < 0 || rings == nullptr) return true;
+    if (!df_rings(b, e)) return true;   // no room: the slot drafts from its own floor, as without a checkpoint
+    if (!dflash2.restore_rings(b, rings, bytes, floor, fp, e)) {
+        basalt::log::warn("basalt serve", "slot %d's drafter rings not restored (%s)", b, e.c_str());
+        return true;
+    }
+    basalt::log::info("basalt serve", "slot %d's drafter rings restored from its checkpoint (floor %lld)", b,
+                      (long long) floor);
+    return true;
+}
+
 bool Engine::gdn_current(int b, const char* why, bool writes, std::string& e) {
     return !ver.fold_on() || ver.fold_settle(&b, 1, why, writes, e);
 }

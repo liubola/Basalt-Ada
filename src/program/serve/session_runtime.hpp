@@ -174,7 +174,8 @@ public:
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
     bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
-    basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
+    basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos,
+                                               const ConvCheckpoint* rings = nullptr);
     bool reserve_checkpoints();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because

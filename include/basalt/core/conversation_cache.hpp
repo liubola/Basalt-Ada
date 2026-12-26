@@ -43,6 +43,11 @@ struct ConversationCheckpoint {
     std::vector<ConversationImageKey> imgs;
     /// The model's running state, its parts as the model names them.
     CheckpointBytes state_a, state_b, state_c, state_d, state_e;
+    /// The model drafter's tap rings (their bytes, floor and config fingerprint), kept only by the newest checkpoint
+    /// of the session that took it: a mount puts them back, anything older drops them. Not stored by the disk tier.
+    CheckpointBytes state_f;
+    int64_t state_f_from = -1;   ///< the rings' floor; -1: none captured
+    uint64_t state_f_fp = 0;     ///< the drafter config's fingerprint
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     /// The turn end where the chain's latest run of exact continuations began (a request that resumed from a
     /// checkpoint, or read from the start): a template that keeps a turn's reasoning while tool calls go on and drops
@@ -52,6 +57,14 @@ struct ConversationCheckpoint {
     // Ordinary layer-split checkpoints retain each device's running state.
     // Whole-session parking is currently single-GPU and rejects these parts.
     std::vector<ConversationCheckpoint> stage_parts;
+
+    /// Lets the older checkpoints of a session go of their drafter rings: the newest one keeps them.
+    void drop_rings() {
+        if (state_f.empty() && state_f_from < 0) return;
+        CheckpointBytes().swap(state_f);
+        state_f_from = -1;
+        state_f_fp = 0;
+    }
 
     size_t bytes() const;
 };

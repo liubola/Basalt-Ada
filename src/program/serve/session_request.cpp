@@ -311,7 +311,7 @@ bool SessionRequest::capture_neutral_snap(int64_t to, ConvCheckpoint& out) {
 }
 
 bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+    basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size(), &c);
     if (r.ok()) r = rt_.session().set_history(c.ids.data(), (int64_t) c.ids.size());
     if (!r.ok()) runtime_.err = r.message;
     return r.ok();
@@ -367,7 +367,7 @@ Flow SessionRequest::restore_image() {
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
-    if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
+    if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions, &incoming->live);
     if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {

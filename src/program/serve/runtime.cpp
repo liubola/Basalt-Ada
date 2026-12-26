@@ -466,6 +466,8 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
     const uint64_t saved_turn = c.source == ConvCheckpoint::kTurnEnd ? c.used : 0;
     checks.push_back(std::move(c));
+    for (ConvCheckpoint& k : checks)
+        if (&k != &checks.back()) k.drop_rings();   // the rings stay only with the newest checkpoint of the chain
     for (;;) {   // the strides have a count of their own: --prompt-cache counts the others
         size_t victim = chain_stride_victim(checks);
         if (victim == checks.size()) {
@@ -568,6 +570,9 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         }
     }
     ckd_further_n = fi;
+    // the drafter's rings beside the running state; a refusal only loses the warm drafter (a cold floor on mount)
+    c.drop_rings();
+    if (!s.capture_draft_rings(c.state_f, c.state_f_from, c.state_f_fp).ok() || c.state_f_from < 0) c.drop_rings();
     return true;
 }
 
@@ -614,6 +619,8 @@ bool Runtime::slot_turn_checkpoint(int b) {
     }
     c.anchor = sl.pend_anchor;
     sl.checks.push_back(std::move(c));
+    for (ConvCheckpoint& k : sl.checks)
+        if (&k != &sl.checks.back()) k.drop_rings();   // the rings stay only with the newest checkpoint of the slot
     trim_check_pool(false, sl.checks.back().used);
     return true;
 }
@@ -621,7 +628,8 @@ bool Runtime::slot_turn_checkpoint(int b) {
 namespace {
 // A checkpoint's running-state bytes, every card's part.
 uint64_t state_bytes(const ConvCheckpoint& c) {
-    uint64_t n = c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size();
+    uint64_t n = c.state_a.size() + c.state_b.size() + c.state_c.size() + c.state_d.size() + c.state_e.size() +
+                 c.state_f.size();
     for (const ConvCheckpoint& p : c.stage_parts) n += state_bytes(p);
     return n;
 }

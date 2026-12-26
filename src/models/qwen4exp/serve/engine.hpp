@@ -809,6 +809,8 @@ private:
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
     basalt::model::Result slot_running_restored(int b, int64_t pos, const uint8_t* head);
+    bool slot_capture_rings(int b, basalt::core::CheckpointBytes& rings, int64_t& floor, uint64_t& fp, std::string& e);
+    bool slot_restore_rings(int b, const uint8_t* rings, size_t bytes, int64_t floor, uint64_t fp, std::string& e);
     size_t slot_cells_bytes(int b, int64_t positions, size_t* full_segments = nullptr, std::vector<size_t>* segments = nullptr);
     bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
                          basalt::core::ConversationSegmentPool* pool,

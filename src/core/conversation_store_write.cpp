@@ -110,6 +110,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         image.live.state_c = {};
         image.live.state_d = {};
         image.live.state_e = {};
+        image.live.drop_rings();
     }
     const uint64_t bytes = image.bytes();
     if (!within_budget(bytes) || !within_queue(bytes, queue_cap)) return false;

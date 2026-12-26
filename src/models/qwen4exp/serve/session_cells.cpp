@@ -63,6 +63,18 @@ Result Session::running_restored(int64_t pos, const uint8_t* head) {
     return {};
 }
 
+Result Session::capture_draft_rings(basalt::core::CheckpointBytes& rings, int64_t& floor, uint64_t& fp) {
+    std::string err;
+    if (!e_.slot_capture_rings(b_, rings, floor, fp, err)) return {Status::Error, err};
+    return {};
+}
+
+Result Session::restore_draft_rings(const uint8_t* rings, size_t bytes, int64_t floor, uint64_t fp) {
+    std::string err;
+    if (!e_.slot_restore_rings(b_, rings, bytes, floor, fp, err)) return {Status::Error, err};
+    return {};
+}
+
 Result Session::running_restore_begin(int64_t) {
     std::string err;
     if (!e_.slot_restore_begin(b_, err)) return {Status::Error, err};
