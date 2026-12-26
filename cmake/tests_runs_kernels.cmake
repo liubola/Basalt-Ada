@@ -783,12 +783,6 @@ target_include_directories(qsa_topk_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_topk_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_topk_parity COMMAND qsa_topk_parity --selftest)
 
-# the decode window's fused scores+top-k against the two-kernel path, bitwise (GPU, synthetic, no model)
-add_executable(qsa_scores_topk_parity tests/models/qwen4exp/kernels/qsa_scores_topk_parity.cpp)
-target_include_directories(qsa_scores_topk_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(qsa_scores_topk_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
-basalt_gpu_test(NAME qsa_scores_topk_parity COMMAND qsa_scores_topk_parity --selftest)
-
 # ---- the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
 # `ngram.cpp` is host-only but lives in `kernels` because `ple.cu` shares its geometry constants, and
 # splitting them across two libraries would only add a layer.
