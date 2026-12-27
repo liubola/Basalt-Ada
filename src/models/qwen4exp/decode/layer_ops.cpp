@@ -250,7 +250,7 @@ if (!w_sgate->native_data || !w_sup->native_data) {
     // the q6k one-token path dots the gate itself, so it keeps its weight
     const bool g_from_router = b.sh_g1 != nullptr && w_ginp->bytes == (uint64_t) g.n_embd * 2 &&
                                native_router_gemv_supported(g.n_embd, g.n_expert, b.route_k) && g.norm_topk &&
-                               !native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
+                               !native_shexp_q6k_ok(w_sgate->native_type, w_sup->native_type, w_sdown->native_type,
                                                     (int) g.n_embd, (int) g.ffn_width());
     try {
         shared_expert(b.x_q8_0, b.x_q8k, f_gate, p_gate.codes, p_gate.scales, p_gate.offset,
