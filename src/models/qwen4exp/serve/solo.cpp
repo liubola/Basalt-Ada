@@ -12,6 +12,7 @@
 #include "../load/window_rows.hpp"
 
 #include <utility>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -235,6 +236,18 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
+    // the window's put-off accounting runs once the graph is out, in its shadow
+    if (!solo_after_launch_.empty() || r.post_launch) {
+        std::function<void()> hook;
+        auto chain = [&hook](std::function<void()> f) {
+            if (!f) return;
+            hook = hook ? [h = std::move(hook), f = std::move(f)] { h(); f(); } : std::move(f);
+        };
+        for (auto& f : solo_after_launch_) chain(std::move(f));
+        solo_after_launch_.clear();
+        if (r.post_launch) chain(r.post_launch);
+        if (hook) ver.set_served_hook(std::move(hook));
+    }
     // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head
     solo_early_ = false;
     solo_early_err_.clear();
@@ -287,8 +300,27 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
 Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
-    if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
+    const bool early = basalt::core::exp_flag("early_launch", 1) != 0;
+    if (solo_T_ > 1 && solo_own_) {
+        if (early) {   // the draft's take() overwrites solo_conf_: the observe's chance rows are copied out now
+            const int offered = solo_T_ - 1;
+            std::vector<float> conf(solo_conf_, solo_conf_ + offered);
+            solo_after_launch_.push_back([this, conf, offered, keep] { solo_cum_.observe(conf.data(), offered, keep - 1); });
+        } else {
+            solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+        }
+    }
+    if (solo_rule_on_) {
+        if (early) {
+            const bool own = solo_own_;
+            const int t = solo_T_;
+            solo_after_launch_.push_back([this, own, t, keep] {
+                solo_rule_.observe(own ? t - 1 : 0, own ? keep - 1 : 0);
+            });
+        } else {
+            solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
+        }
+    }
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);

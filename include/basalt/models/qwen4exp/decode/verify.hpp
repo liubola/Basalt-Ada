@@ -435,6 +435,7 @@ private:
     bool run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after = nullptr);
     bool run_serve(PoolMultiFn pool, void* user, std::string& err);
     bool run_end(int32_t* out, std::string& err);
+    cudaError_t wait_window_end();
     /// A Q8_0 head in bit planes runs two-stage in the window (q80p_vhead) with the exact list this long: the top_k of
     /// a sampled request (64 at most), 1 for a greedy pick; 0 (every row exact) for a request whose sampling reads more
     /// than that list: a longer list, a logit bias, non-neutral penalties.
@@ -577,6 +578,9 @@ private:
     int head_from_ = 0;
     int32_t* h_head_from_ = nullptr; int32_t* m_head_from_ = nullptr;
     int32_t* h_pprev_ = nullptr; int32_t* m_pprev_ = nullptr;   ///< the window's two PLE predecessors (device gather)
+    int32_t* h_win_ = nullptr;   int32_t* m_win_ = nullptr;     // window-end stamp: [0] the host's epoch, [1] the GPU's echo
+    long long win_epoch_ = 0;
+    bool graph_stamp_ = false;   ///< this window's stream ends in the mapped stamp: run_end spins instead of syncing
     /// --exp ple_dev: a solo window's PLE rows are hashed and decoded on the GPU from the RAM table (ple_dev.hpp)
     const basalt::kernels::PleDev* ple_dev_ = nullptr;
     bool ple_dev_tried_ = false;

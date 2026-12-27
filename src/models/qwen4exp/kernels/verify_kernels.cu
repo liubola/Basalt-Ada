@@ -472,6 +472,16 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 }
 
 namespace {
+__global__ void win_stamp_kernel(int32_t* done, const int32_t* go) {
+    *done = *go;
+}
+}  // namespace
+void win_stamp(int32_t* done, const int32_t* go, void* stream) {
+    win_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(done, go);
+    check("win_stamp");
+}
+
+namespace {
 __global__ void word_copy_list_kernel(WordCopyList l) {
     const WordCopy e = l.e[blockIdx.x];
     for (int i = threadIdx.x; i < e.n; i += blockDim.x) e.dst[i] = e.src[i];

@@ -326,6 +326,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
+    if (basalt::core::exp_flag("early_launch", 1) != 0) {
+        win_epoch_ += 1;
+        *(volatile int32_t*) h_win_ = (int32_t) win_epoch_;   // the graph's stamp node (and a post-sampling one) echo it
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     // Match the recorded head. A wide series scores the whole vocabulary here, so it must
     // neither launch the peer screen nor wait for a list from the ordinary split graph.
@@ -346,6 +350,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     progress_at("verify window: launching graph at position", pos0);
+    // the stamp node ends the graph's dependency chain, so its echo implies the whole window: the host may spin on it
+    // only when nothing after the graph writes the picks (a sampled head does, on the same stream, behind its stamp)
+    graph_stamp_ = basalt::core::exp_flag("early_launch", 1) != 0 && next_ == nullptr && tp_peer_ == nullptr &&
+                   tp_sync_ == nullptr && !hs_two_ && !gs_split_;
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
@@ -431,6 +439,21 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.ple_early = ple_early;
     }
     return true;
+}
+
+// The window's mapped stamp: a last node (or a post-sampling launch) echoes the host's epoch once everything
+// before it on the stream has run. The host spins on the echo; a stalled or unstamped window falls back to the
+// blocking sync after 2ms (the watchdog and error paths below read the sync's result as they always did).
+cudaError_t Verifier::wait_window_end() {
+    if (!graph_stamp_) return cudaStreamSynchronize(cs_);
+    const Clock::time_point t0 = Clock::now();
+    const int32_t want = (int32_t) win_epoch_;
+    volatile int32_t* done = (volatile int32_t*) (h_win_ + 1);
+    for (;;) {
+        if (*done == want) return cudaSuccess;
+        basalt::platform::cpu_relax();
+        if (ms_since(t0) > 2.0) return cudaStreamSynchronize(cs_);
+    }
 }
 
 int64_t Verifier::window_steps() const { return basalt::kernels::loop_adapter().loaded() ? n_steps_ : le_ - lb_; }
@@ -609,13 +632,17 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(head_err))
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
                                 probe ? m_q_ : nullptr, probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+        if (graph_stamp_ && basalt::core::exp_flag("early_launch", 1) != 0)
+            basalt::kernels::win_stamp(m_win_ + 1, m_win_, cs_);   // re-stamp behind the sampling: the picks follow it
     }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
-    // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
-    // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    // outlives the process - which could leave the GPU in a lost state.  With the window-end stamp the host waits on
+    // the mapped echo and no driver call wakes it; the blocking sync stays as the fallback (and for the graphs that
+    // carry no stamp, like the peer screen's or a split stage's), because polling with cudaStreamQuery would cost
+    // decode time (a core calling the driver beside the expert workers).
+    const cudaError_t se = wait_window_end();
     gm.mark(-1);
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);

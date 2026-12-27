@@ -4,6 +4,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <algorithm>
 #include <cmath>
@@ -80,6 +81,9 @@ bool Verifier::capture(int T, std::string& err) {
     pdl_rec_ = pdl_try;
     basalt::kernels::pdl_count() = 0;
     const bool ok = record_window(T, cs_, rerr);
+    // the window's last node echoes the host's epoch into the mapped stamp: run_end spins on it instead of a sync
+    if (ok && basalt::core::exp_flag("early_launch", 1) != 0)
+        basalt::kernels::win_stamp(m_win_ + 1, m_win_, cs_);
     pdl_rec_ = false;
     const long pdl_n = basalt::kernels::pdl_count();
     cudaGraph_t graph = nullptr;

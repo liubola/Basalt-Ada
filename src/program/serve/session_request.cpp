@@ -185,6 +185,7 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.pos = p;
     d.output_remaining = max_new - produced_n;
     d.first_continuation = !first_window && produced_n == 1 && reply_drawn() == 0 && ppl == nullptr;
+    if (!deferred_.empty()) d.post_launch = [fns = std::move(deferred_)] { for (auto& f : fns) f(); };
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
@@ -259,7 +260,23 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
         wide_copy_.observe(max_window(), max_lookup_window(), from_sfx, sfx_match, T, a);
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
-    if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
+    if (runtime_.o.batch == 1 && basalt::core::exp_flag("early_launch", 1) != 0) {
+        // the observation's inputs are captured now: the next window's draft_next (ahead of the launch that runs this)
+        // has already turned drafter_before_/drafter_after_ over to its own round by then
+        deferred_.push_back([this, from_sfx, from_grammar, n_neural, T, a, sfx_match, ms, before = drafter_before_,
+                             after = drafter_after_] {
+            observe_policy_now(from_sfx, from_grammar, n_neural, T, a, sfx_match, ms, before, after);
+        });
+        return;
+    }
+    observe_policy_now(from_sfx, from_grammar, n_neural, T, a, sfx_match, ms, drafter_before_, drafter_after_);
+}
+
+void SessionRequest::observe_policy_now(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, double ms,
+                                        bool drafter_before, bool drafter_after) {
+    if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
+    const basalt::model::ModelSession& s = rt_.session();
+    if (!from_grammar) rt_.policy->observe_round(drafter_before && !from_sfx, drafter_after, T, a + 1, ms);
     if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms, sampled_copies());
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
@@ -275,6 +292,8 @@ Flow SessionRequest::decode() {
     using Host = basalt::core::DecodeHostTiming;
     const Host::Scope scope(basalt::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
     const Flow flow = decode_loop(*this);
+    for (auto& f : deferred_) f();   // the last window's deferral: no next window runs it
+    deferred_.clear();
     rt_.finish_park_prefault(true);
     return flow;
 }

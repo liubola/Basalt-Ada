@@ -769,6 +769,7 @@ private:
     bool solo_skipped_ = false;   // the last solo round made none (its rows wait in the drafter's store)
     basalt::core::DraftRuleAdapt solo_rule_{};
     basalt::core::DraftRule solo_rule_now_{};   // the rule the last chain ran by
+    std::vector<std::function<void()>> solo_after_launch_;   // the window's put-off observes, run by the next window's launch
     std::chrono::steady_clock::time_point solo_w0_{};
     int64_t solo_dpos_ = -1;   // where the last timed draft started (the window after it starts there)
     // ---- what a slot's session asks of the engine (slots.cpp)

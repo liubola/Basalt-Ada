@@ -192,6 +192,9 @@ void copy_plan_from_mapped(int32_t* dst, const int32_t* src, long long n, const 
 /// copy_from_mapped, or zeros when *skip == value (n a multiple of 4, 16-byte aligned).
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream);
+/// The window-end stamp: *done = *go, both mapped host cells (device pointers). A graph's last node or a
+/// post-sampling launch drops it there, and the host spins on *done instead of a blocking stream sync.
+void win_stamp(int32_t* done, const int32_t* go, void* stream);
 
 /// Rows of the S2/S4/S8 embedding for T token ids read from DEVICE memory; out (T, n).  Bitwise `embedding_gather`.
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,

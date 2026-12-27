@@ -170,6 +170,9 @@ struct DecodeRequest {
     bool first_continuation = false;
     /// Remaining prompt rows waiting behind this decode window (0 when decoding alone).
     int64_t prompt_rows = 0;
+    /// Work the request put off until its window's graph is out (host-side output/accounting that reads nothing the
+    /// window writes). The engine runs it once per window, just after the launch; a model that never runs it drops it.
+    std::function<void()> post_launch;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`

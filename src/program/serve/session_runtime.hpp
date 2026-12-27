@@ -4,6 +4,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "session_engine.hpp"
 
+#include <functional>
+#include <utility>
+
 #include "batch_plan.hpp"
 #include "media_cache.hpp"
 #include "prompt_parts.hpp"
@@ -446,6 +449,8 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0);
+    void observe_policy_now(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, double ms,
+                            bool drafter_before, bool drafter_after);
     void mark_after_window() {}
     void mark_loop_end() {
         if (ppl == nullptr && !batch_first) rt_.prefault_during_decode((int64_t) consumed.size(), rt_.active_slot());
@@ -519,6 +524,7 @@ private:
     basalt::model::Result round_;   // the round TierStep ran before the window
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
+    std::vector<std::function<void()>> deferred_;   // the window's put-off accounting, run by the next window's launch
     size_t next_block_ = 0;
     int64_t late_media_[2] = {-1, -1};   ///< media checkpoints the read goes past and saves behind its end, ascending
     double live_ms_ = -1e9;
