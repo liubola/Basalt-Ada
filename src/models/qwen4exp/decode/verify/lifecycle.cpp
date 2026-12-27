@@ -291,6 +291,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     }
     nat_xq_ = b.take<uint8_t>(T * nat_act);
     xh16_ = b.take<uint16_t>(T * N);
+    route_ctr_ = b.take<unsigned>(1);
     hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
         basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff), nat_scratch));
     head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);

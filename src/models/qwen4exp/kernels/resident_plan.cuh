@@ -16,22 +16,23 @@ static_assert(kVerifyMaxT * 8 <= kResidentPlanEntries, "resident_plan: a window'
 static_assert(kResidentPlanEntries <= 2 * kResidentPlanMax, "resident_plan: two entries a thread in the scan");
 static_assert(kResidentPlanExperts <= 1024, "resident_plan: an expert id in ten bits");
 
-// `tid` is the thread's index in a block of kResidentPlanMax threads; every thread of the block calls it
+// `tid` is the thread's index in a block of `nthreads` threads (kResidentPlanMax for the kernels below); every thread
+// of the block calls it.  n at most 2 * nthreads (the entries' scan takes two a thread) and n_expert at most nthreads.
 __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __restrict__ ids, int n, int k,
                                                     const int32_t* __restrict__ res, int n_expert,
                                                     const uint8_t* cache_base, const unsigned long long* slot_off,
                                                     long long blob, int32_t* __restrict__ pl, long long capx,
                                                     uint32_t* skip, uint32_t ring, volatile uint32_t* plan_err,
-                                                    uint32_t* tally = nullptr) {
+                                                    uint32_t* tally = nullptr, int nthreads = kResidentPlanMax) {
     __shared__ int32_t s_ids[kResidentPlanEntries];
     __shared__ uint16_t s_rank[kResidentPlanEntries];   // an entry's place among its expert's entries
     __shared__ int32_t s_cnt[kResidentPlanExperts];
     __shared__ int32_t s_first[kResidentPlanExperts];
     __shared__ int s_bad;
     if (tid == 0) s_bad = 0;
-    for (int x = tid; x < kResidentPlanExperts; x += kResidentPlanMax) s_cnt[x] = 0;
+    for (int x = tid; x < kResidentPlanExperts; x += nthreads) s_cnt[x] = 0;
     __syncthreads();
-    for (int j = tid; j < n; j += kResidentPlanMax) {
+    for (int j = tid; j < n; j += nthreads) {
         const int32_t eid = ids[j];
         s_ids[j] = eid;
         if (eid < 0 || eid >= n_expert || res[eid] < 0) atomicOr(&s_bad, 1);
@@ -69,8 +70,6 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         }
     }
     __syncthreads();
-    const int e = tid;
-    const int cnt = e < n_expert ? s_cnt[e] : 0;
 
     int32_t* counts = pl;
     int32_t* start = pl + 4;
@@ -103,10 +102,11 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
             const int vg = __shfl_up_sync(0xffffffffu, ig, o), ve = __shfl_up_sync(0xffffffffu, ie, o);
             if (lane >= o) { ig += vg; ie += ve; }
         }
+        const int nw = nthreads / 32;
         if (lane == 31) { s_wg[warp] = ig; s_we[warp] = ie; }
         __syncthreads();
         if (warp == 0) {
-            int g = s_wg[lane], en = s_we[lane];
+            int g = lane < nw ? s_wg[lane] : 0, en = lane < nw ? s_we[lane] : 0;
             const int g_in = g, e_in = en;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
@@ -127,7 +127,9 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
         }
         __syncthreads();
     }
-    if (e < n_expert && cnt > 0) {
+    for (int e = tid; e < n_expert; e += nthreads) {
+        const int cnt = s_cnt[e];
+        if (cnt <= 0) continue;
         const int grp_idx = s_grp[e], ent_start = s_ent[e];
         const int32_t slot = res[e];
         const unsigned long long p =
@@ -138,7 +140,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
             start[grp_idx + q] = ent_start + q * kGroupMaxEntries;
         }
     }
-    for (int j = tid; j < n; j += kResidentPlanMax) {
+    for (int j = tid; j < n; j += nthreads) {
         const int at = s_ent[s_ids[j]] + s_rank[j];
         dst[at] = j;
         tok[at] = j / k;

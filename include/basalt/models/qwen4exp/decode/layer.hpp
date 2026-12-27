@@ -116,6 +116,7 @@ struct MoEBuffers {
     float* dense_gate = nullptr;  ///< n_ff: a dense feed-forward's gate and up projections
     float* dense_up = nullptr;    ///< n_ff
     uint8_t* dense_q8_1 = nullptr;///< native_q8_1_bytes(n_embd): its activation, block_q8_1
+    unsigned* route_ctr = nullptr;///< the fused router's counter (one word, zeroed by the session, the kernel leaves it zero)
 };
 
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k);

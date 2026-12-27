@@ -494,6 +494,20 @@ target_include_directories(route_plan_parity PRIVATE ${_gpu_include_directories}
 target_link_libraries(route_plan_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME route_plan_parity COMMAND route_plan_parity)
 set_tests_properties(route_plan_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the fused router (GEMV + softmax + top-k + resident plan + the f16 rows in one launch) against the two-launch path,
+# bitwise, with tie groups in the logits (GPU, synthetic, no model)
+add_executable(router_gemv_parity tests/models/qwen4exp/kernels/router_gemv_parity.cpp)
+target_include_directories(router_gemv_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(router_gemv_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME router_gemv_parity COMMAND router_gemv_parity)
+set_tests_properties(router_gemv_parity PROPERTIES SKIP_RETURN_CODE 77)
+# one decode layer's MoE pieces at the A3B geometry: the fused router (GEMV + top-8 + plan + f16 rows), the tile
+# products, a dense int8-row MMVQ and the QSA block scores (GPU, synthetic, no model)
+add_executable(qwen4exp_layer_bench tests/kernels/qwen4exp_layer_bench.cpp)
+target_include_directories(qwen4exp_layer_bench PRIVATE ${_gpu_include_directories})
+target_link_libraries(qwen4exp_layer_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME qwen4exp_layer_bench COMMAND qwen4exp_layer_bench)
+set_tests_properties(qwen4exp_layer_bench PROPERTIES SKIP_RETURN_CODE 77)
 # the overlapped windows kernels: the list copy of a stage snapshot against a CPU copy, and the flag raised behind a
 # stream writes (GPU, synthetic, no model; --bench)
 add_executable(pair_snapshot_parity tests/models/qwen4exp/kernels/pair_snapshot_parity.cpp)

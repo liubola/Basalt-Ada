@@ -25,6 +25,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 #include "resident_plan.cuh"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cfloat>
 #include <cmath>
@@ -50,14 +51,18 @@ __device__ __forceinline__ uint32_t ordered_bits(float v) {
 }
 // the float of ordered_bits' key
 __device__ __forceinline__ float ordered_float(uint32_t k) { return __uint_as_float((k & 0x80000000u) != 0 ? k ^ 0x80000000u : ~k); }
-// REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked
+// REG = experts / 32 (16: 512 experts, 8: 256), KT = experts picked, CG: read the logits back from L2 (__ldcg) after a
+// device counter said every block of the same grid is done - an L1 line of an earlier launch would route stale bits
 // one token's selection by one warp (`lane` its lane)
-template <int REG, int KT, bool NORM>
+template <int REG, int KT, bool NORM, bool CG = false>
 __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                          float* __restrict__ weights, int lane) {
     float values[REG];
 #pragma unroll
-    for (int i = 0; i < REG; ++i) values[i] = logits[lane + i * 32];
+    for (int i = 0; i < REG; ++i) {
+        if constexpr (CG) values[i] = __ldcg(logits + lane + i * 32);
+        else values[i] = logits[lane + i * 32];
+    }
     __syncwarp();
     float maximum = -INFINITY;
 #pragma unroll
@@ -557,15 +562,9 @@ __global__ void router_pair_plan_2048_kernel(const float* x, int64_t ldx,
 // and one group: entry j is group j (pointer of its slot, start j), dst j, token 0; the same bits as resident_plan_block's
 // plan, with no block barrier and no shared memory
 template <int REG, int KT, bool NORM>
-__launch_bounds__(32, 1)
-__global__ void route_plan1(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                            ResidentPlanArgs p) {
-    pdl_wait();
-    // the dependent launch is released here, not at this kernel's exit: the expert gate/up's blocks are resident and wait
-    // for this plan in their own pdl_wait (which also waits for this grid's memory), instead of launching a few us late
-    pdl_launch_dependents();
-    const int lane = (int) threadIdx.x;
-    const int expert = route_row<REG, KT, NORM>(logits, ids, weights, lane);
+__device__ __forceinline__ void route_plan1_body(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                                 float* __restrict__ weights, ResidentPlanArgs p, int lane) {
+    const int expert = route_row<REG, KT, NORM, true>(logits, ids, weights, lane);
     const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
     if (p.tally != nullptr && slot >= 0) atomicAdd(&p.tally[expert], 1u);   // the expert map's routed counts
     if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
@@ -596,6 +595,16 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
         counts[1] = KT;
         counts[2] = 0;
     }
+}
+template <int REG, int KT, bool NORM>
+__launch_bounds__(32, 1)
+__global__ void route_plan1(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                            ResidentPlanArgs p) {
+    pdl_wait();
+    // the dependent launch is released here, not at this kernel's exit: the expert gate/up's blocks are resident and wait
+    // for this plan in their own pdl_wait (which also waits for this grid's memory), instead of launching a few us late
+    pdl_launch_dependents();
+    route_plan1_body<REG, KT, NORM>(logits, ids, weights, p, (int) threadIdx.x);
 }
 // A few tokens (every entry in one warp's lanes): route_plan's output with a warp a token routing, then warp 0 planning.
 // Fewer entries than a group holds, so each expert has one group; groups follow their experts' first entries and an
@@ -754,6 +763,137 @@ __global__ void route_prior(const float* logits, ResidentTabs held, float boost,
         }
     }
 }
+// ---- the router's GEMV, its routing and its plan in one launch ----
+
+// the single-row MMVF's reductions (native_bf16.cu's mmvf_warp_scatter<8> and mmvf_block_scatter's second tree),
+// so a logit carries the two-launch path's bits
+template <int BS>
+__device__ __forceinline__ float gemv8_warp_total(float (&a)[8]) {
+    const int lane = (int) threadIdx.x & 31;
+#pragma unroll
+    for (int off = 16; off >= 8; off >>= 1)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
+#pragma unroll
+    for (int half = 4; half >= 1; half >>= 1) {
+        const bool up = (lane & half) != 0;
+#pragma unroll
+        for (int i = 0; i < half; ++i) {
+            const float mine = up ? a[i + half] : a[i];
+            const float other = up ? a[i] : a[i + half];
+            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
+        }
+    }
+    return a[0];
+}
+// lanes 0..7 end with the eight items' totals over the block's eight warps, the original's second tree
+__device__ __forceinline__ float gemv8_block_total(float (&a)[8]) {
+    __shared__ float partial[8][9];
+    const int t = (int) threadIdx.x, lane = t & 31;
+    const float warp_total = gemv8_warp_total<256>(a);
+    if (lane < 8) partial[lane][t >> 5] = warp_total;
+    __syncthreads();
+    if (t >= 8) return 0.0f;
+    float q[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) q[i] = partial[t][i] + 0.0f;
+    return ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+}
+
+// Grid (n_out + 1 extra-row block when w1 is set + 1 router block) x tiles of 8 tokens, BS = 256 threads.  Blocks
+// [0, n_out) walk their weight row's pairs in the single-row MMVF's order and, beside the logits, turn their tile's
+// activation rows into the f16 words the NVFP4 tile kernels read (rows_kernel's layout and rounding; a shuffle a
+// word); the extra row's block lands it in y1 per token; the router block spins on the device counter (the kernel
+// leaves it zero), routes the window's rows with route_row and plans them with resident_plan_block.  Every logit,
+// pick and plan byte is the two-launch path's (bf16_gemv_fp32_mmvf + native_router_multi/plan).  x is the launch
+// before's output: no __restrict__, its loads stay below pdl_wait.
+template <int REG, int KT, bool NORM>
+__launch_bounds__(256, 1)
+__global__ void router_gemv_route(const float* x, int64_t ldx, const uint16_t* __restrict__ w, float* __restrict__ logits,
+                                  int64_t ldy, const uint16_t* __restrict__ w1, float* __restrict__ y1,
+                                  int32_t* __restrict__ ids, float* __restrict__ weights, uint16_t* __restrict__ xh,
+                                  int n_tok, int n1, ResidentPlanArgs p, unsigned* ctr) {
+    pdl_wait();
+    constexpr int BS = 256, NT = 8, NPAIRS = 1024, NOUT = REG * 32, WORDS = NT * 512;
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int r = (int) blockIdx.x, k0 = (int) blockIdx.y * NT;
+    const int rows = min(n_tok - k0, NT);
+    if (r == NOUT + (n1 > 0 ? 1 : 0)) {   // the router's block (one per launch, tile 0)
+        if (blockIdx.y != 0) return;
+        if (t == 0) {
+            while (__ldcg(ctr) < (unsigned) ((NOUT + (n1 > 0 ? 1 : 0)) * (int) gridDim.y)) __nanosleep(64);
+            *ctr = 0;
+        }
+        __syncthreads();
+        pdl_launch_dependents();
+        if (n_tok == 1) {
+            route_plan1_body<REG, KT, NORM>(logits, ids, weights, p, lane);
+        } else {
+            for (int row = warp; row < n_tok; row += BS / 32)
+                route_row<REG, KT, NORM, true>(logits + (size_t) row * NOUT, ids + (size_t) row * KT,
+                                               weights + (size_t) row * KT, lane);
+            __syncthreads();
+            if (p.plan != nullptr)
+                resident_plan_block(t, ids, n_tok * KT, KT, p.res, p.n_expert, p.cache_base, p.slot_off, p.blob,
+                                    p.plan, p.capx, nullptr, 0, p.plan_err, p.tally, BS);
+        }
+        return;
+    }
+    if (r > NOUT || (r == NOUT && n1 == 0)) return;   // past the extra row when there is none
+    const bool extra = r == NOUT;
+    const uint16_t* __restrict__ wr = extra ? w1 : w + (size_t) r * (NPAIRS * 2);
+    // the weights are constant data: the row's first pair is staged and the rest pulled into L2 while they arrive
+    const uint32_t first_weight = t < NPAIRS ? reinterpret_cast<const uint32_t*>(wr)[t] : 0u;
+    for (int pair = t + BS; pair < NPAIRS; pair += BS)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint32_t*>(wr) + pair));
+    float acc[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
+    for (int pair = t; pair < NPAIRS; pair += BS) {
+        const uint32_t weight = pair == t ? first_weight : reinterpret_cast<const uint32_t*>(wr)[pair];
+        const float w0 = f32_from_bf16((uint16_t) weight), wh = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+        for (int k = 0; k < NT; ++k) {
+            const float2 in = k < rows ? reinterpret_cast<const float2*>(x + (size_t) (k0 + k) * ldx)[pair]
+                                       : make_float2(0.f, 0.f);
+            acc[k] = __fmaf_rn(w0, in.x, acc[k]);
+            acc[k] = __fmaf_rn(wh, in.y, acc[k]);
+        }
+    }
+    const float sum = gemv8_block_total(acc);
+    if (t < NT && t < rows) {
+        if (extra) y1[k0 + t] = sum;
+        else logits[(size_t) (k0 + t) * ldy + r] = sum;
+    }
+    if (xh != nullptr && !extra) {   // the tile's rows to f16, this block's words (row k's word (g, j) with 8g + j = r)
+        for (int wl = r; wl < WORDS; wl += NOUT) {
+            const int k = wl >> 9;
+            if (k >= rows) break;
+            const int rem = wl & 511, g2 = rem >> 3, j2 = rem & 7;
+            const int p2 = 8 * g2 + (j2 >> 1);   // the float2 holding element 16g + j (its +4 partner holds 16g + j + 8)
+            const float2 mine = reinterpret_cast<const float2*>(x + (size_t) (k0 + k) * ldx)[(size_t) ((t & 255) + ((p2 >> 8) << 8))];
+            const float other = __shfl_xor_sync(0xffffffffu, mine.x, 4);
+            if (t == (p2 & 255)) {
+                const __half2 h = __floats2half2_rn(mine.x, other);
+                xh[(size_t) (k0 + k) * 512 + rem] = *reinterpret_cast<const uint32_t*>(&h);
+            }
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (t == 0) atomicAdd(ctr, 1u);
+}
+
+using GemvRouteFn = void (*)(const float*, int64_t, const uint16_t*, float*, int64_t, const uint16_t*, float*,
+                             int32_t*, float*, uint16_t*, int, int, ResidentPlanArgs, unsigned*);
+GemvRouteFn gemv_route_fn(int n_expert, int k, bool norm) {
+    if (n_expert == 512 && k == 10) return norm ? router_gemv_route<16, 10, true> : router_gemv_route<16, 10, false>;
+    if (n_expert == 256 && k == 8) return norm ? router_gemv_route<8, 8, true> : router_gemv_route<8, 8, false>;
+    if (n_expert == 512 && k == 8) return norm ? router_gemv_route<16, 8, true> : router_gemv_route<16, 8, false>;
+    if (n_expert == 256 && k == 10) return norm ? router_gemv_route<8, 10, true> : router_gemv_route<8, 10, false>;
+    return nullptr;
+}
+
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -878,5 +1018,40 @@ void route_prior_top10(const float* logits, const ResidentTabs& held, float lamb
                std::exp(lambda), ids, weights, counts);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
+}
+
+bool native_router_gemv_supported(int64_t n_in, int64_t n_expert, int64_t k) {
+    return n_in == 2048 && gemv_route_fn((int) n_expert, (int) k, true) != nullptr;
+}
+
+void native_router_gemv(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
+                        const uint16_t* w1, float* y1, int32_t* ids, float* weights, uint16_t* xh,
+                        int n_tok, int64_t n_in, int n_expert, int k, bool norm, const ResidentPlanArgs* plan,
+                        unsigned* ctr, void* stream) {
+    const GemvRouteFn fn = gemv_route_fn(n_expert, k, norm);
+    if (fn == nullptr || n_in != 2048)
+        throw std::invalid_argument("native router gemv: not built for these experts, picks and width");
+    const int n1 = w1 != nullptr ? 1 : 0;
+    if (!stream || n_tok < 1 || (ldx & 1) != 0 || ldx < n_in || ldy < n_expert || ctr == nullptr ||
+        (w1 != nullptr && (y1 == nullptr || !valid(w1, (size_t) n_in * 2))) ||
+        !valid(x, (size_t) n_tok * ldx * 4) || !valid(w, (size_t) n_expert * n_in * 2) ||
+        !valid(logits, (size_t) n_tok * ldy * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
+        !valid(weights, (size_t) n_tok * k * 4) || (xh != nullptr && !valid(xh, (size_t) n_tok * n_in * 2)) ||
+        overlap(x, (size_t) n_tok * ldx * 4, logits, (size_t) n_tok * ldy * 4) ||
+        overlap(x, (size_t) n_tok * ldx * 4, ids, (size_t) n_tok * k * 4) ||
+        overlap(logits, (size_t) n_tok * ldy * 4, ids, (size_t) n_tok * k * 4) ||
+        overlap(logits, (size_t) n_tok * ldy * 4, weights, (size_t) n_tok * k * 4))
+        throw std::invalid_argument("native router gemv requires a stream, aligned disjoint buffers and a counter");
+    if (plan != nullptr) {
+        if (plan->plan == nullptr || plan->res == nullptr || n_tok * k > kRouterGemvPlanMax)
+            throw std::invalid_argument("native router gemv (plan): a plan, a residency table, at most 512 entries");
+    }
+    ResidentPlanArgs p;
+    if (plan != nullptr) p = *plan;
+    const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
+    launch_pdl(fn, dim3((unsigned) (n_expert + n1 + 1), tiles), dim3(256), 0, static_cast<cudaStream_t>(stream),
+               x, ldx, w, logits, ldy, w1, y1, ids, weights, xh, n_tok, n1, p, ctr);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 }

@@ -800,6 +800,8 @@ private:
     uint8_t* hit_xq_ = nullptr;
     uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
     uint16_t* xh16_ = nullptr;    // f16 (NVFP4) or bf16 (MXFP8) activation rows for the tensor-core experts (tile_type)
+    unsigned* route_ctr_ = nullptr;   // the fused router's one device word (zeroed with the arena, the kernel leaves it zero)
+    bool xh_from_router_ = false;   // this layer's fused router wrote the f16 rows (tiles() packs them otherwise)
     // the format of layer l's routed experts when this card runs them on tensor cores (kernels/moe_ffn.hpp's tiles, 2048 x
     // 512), 0 when it does not: NVFP4 (40) in the zero-doorbell graph; MXFP8 (46) in every window, the tiles being its
     // decode kernels (the device-planned tail's and the host-planned windows' groups too)

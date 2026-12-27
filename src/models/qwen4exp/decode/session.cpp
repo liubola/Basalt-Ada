@@ -502,6 +502,8 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     }
     // every owned GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    // the fused router's counter: zero once (and the kernel leaves it zero)
+    cudaMemsetAsync(s.moe.route_ctr, 0, 4, cs);
     // and every owned QSA layer's cache and indexer
     if (s.kv_disk != nullptr) s.kv_disk->reset_state();
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);

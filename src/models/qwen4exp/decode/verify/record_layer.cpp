@@ -462,34 +462,56 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     // the gate those rows give is applied by post's combine where that is a launch of its own (its last branch)
     sh_gate_late = sh_pair && !dm && v_.tp_sync_ == nullptr && n > 1 && !comb_next(step);
     if (routed) {
+        v_.xh_from_router_ = false;
     } else if (router_multi) {
         try {
             PdlScope ps(pdl);   // after the hc read's last kernel (the fork adds no node on this stream)
-            ResidentPlanArgs pa;
-            if (route_planned) {
-                pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
-                pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
-                pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
-                pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
-            }
-            if (sh_pair && route_planned && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) {
-                native_router_pair_plan_2048(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_,
-                                             (const uint16_t*) w_gi->data, v_.sh_g_, v_.ids_, v_.w_, n, g.norm_topk, pa,
-                                             v_.route_done_, cs);
-                if (sh_fork && !sh_gate_late) cudaEventRecord(v_.ev_rg_, cs);
+            // the router's GEMV, its top-8 and (route_planned) its plan in one launch, the f16 rows beside them;
+            // wider windows than the fused plan takes run the two-launch path
+            const bool gemv_fused = native_router_gemv_supported(N, NE, K) &&
+                                    (!route_planned || n * (int) K <= kRouterGemvPlanMax);
+            if (gemv_fused) {
+                ResidentPlanArgs pa;
+                if (route_planned) {
+                    pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+                    pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
+                    pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
+                    pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
+                }
+                native_router_gemv(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE,
+                                   sh_pair ? (const uint16_t*) w_gi->data : nullptr, sh_pair ? v_.sh_g_ : nullptr,
+                                   v_.ids_, v_.w_, v_.xh16_, n, N, (int) NE, (int) K, g.norm_topk,
+                                   route_planned ? &pa : nullptr, v_.route_ctr_, cs);
+                v_.xh_from_router_ = true;
+                if (sh_pair && sh_fork && !sh_gate_late) cudaEventRecord(v_.ev_rg_, cs);
             } else {
-                if (sh_pair) {
-                    bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, NE,
-                                             (const uint16_t*) w_gi->data, v_.sh_g_, 1, 1, N, n, cs);
+                ResidentPlanArgs pa;
+                if (route_planned) {
+                    pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
+                    pa.cache_base = v_.hits_.cache_base; pa.slot_off = v_.slot_off_d_; pa.blob = (long long) v_.hits_.blob;
+                    pa.plan = v_.plan_; pa.capx = (long long) v_.max_t_ * K; pa.plan_err = v_.m_plan_err_;
+                    pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
+                }
+                if (sh_pair && route_planned && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) {
+                    native_router_pair_plan_2048(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_,
+                                                 (const uint16_t*) w_gi->data, v_.sh_g_, v_.ids_, v_.w_, n, g.norm_topk, pa,
+                                                 v_.route_done_, cs);
                     if (sh_fork && !sh_gate_late) cudaEventRecord(v_.ev_rg_, cs);
                 } else {
-                    bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
-                                              NE, n, cs);
+                    if (sh_pair) {
+                        bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, NE,
+                                                 (const uint16_t*) w_gi->data, v_.sh_g_, 1, 1, N, n, cs);
+                        if (sh_fork && !sh_gate_late) cudaEventRecord(v_.ev_rg_, cs);
+                    } else {
+                        bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
+                                                  NE, n, cs);
+                    }
+                    if (route_planned)
+                        native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
+                    else
+                        native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs, g.norm_topk);
                 }
-                if (route_planned)
-                    native_router_plan(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, g.norm_topk, pa, cs);
-                else
-                    native_router_multi(v_.logits_, v_.ids_, v_.w_, n, (int) NE, (int) K, cs, g.norm_topk);
+                v_.xh_from_router_ = false;
             }
         } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
     } else
@@ -497,6 +519,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         MoEBuffers mb = ss.moe;
         mb.logits = v_.logits_ + t * NE; mb.ids = v_.ids_ + t * K; mb.weights = v_.w_ + t * K;
         if (!moe_route(wt, g, l, K, mb, v_.mixed_ + t * N, cs, err, nullptr)) return false;
+        v_.xh_from_router_ = false;
     }
     if (dm && (v_.route_prior_ > 0.0f || v_.route_tail_skip_ > 0) && n * (int) K <= kDmCap) {   // opt-in routing changes
         ResidentTabs held;

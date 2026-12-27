@@ -46,6 +46,19 @@ void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w
                                   const uint16_t* w_sh, float* sh_g, int32_t* ids, float* weights,
                                   int n_tok, bool norm, const ResidentPlanArgs& plan,
                                   uint32_t* done_ctr, void* stream);
+/// The window's entries the fused router plans itself (a 256-thread block plans them; kRoutePlanMax needs 1024).
+inline constexpr int kRouterGemvPlanMax = 512;
+/// The router's BF16 GEMV (single-row MMVF order, n_in 2048), its softmax + top-k and - with `plan` - the resident
+/// plan in ONE launch, writing the f16 activation rows (`xh`, rows_kernel's layout, may be null) beside the logits:
+/// every logit, pick and plan byte the two-launch path's.  `w1` (one extra weight row, `y1` its per-token dot) rides
+/// along like bf16_gemv_fp32_mmvf_pair's shared-expert row; either may be null.  `ctr` is one device word, zero
+/// before the call; the kernel leaves it zero.  Wider windows (n_tok * k over kRouterGemvPlanMax with a plan) take
+/// the two-launch path.
+bool native_router_gemv_supported(int64_t n_in, int64_t n_expert, int64_t k);
+void native_router_gemv(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
+                        const uint16_t* w1, float* y1, int32_t* ids, float* weights, uint16_t* xh,
+                        int n_tok, int64_t n_in, int n_expert, int k, bool norm, const ResidentPlanArgs* plan,
+                        unsigned* ctr, void* stream);
 /// Residency-biased routing (opt-in, changes the output): n_tok rows as native_router_multi, except that an
 /// expert a GPU holds (any table of `held` has a slot for it) is picked as if its probability were exp(lambda) times
 /// larger. Only the selection is biased: the weights are the router's own probabilities of the picked experts,
