@@ -53,7 +53,7 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// rows_kernel / rows_bf16_kernel whose blocks past `rblocks` copy `n_words` words from src to dst instead
+// the f16 packer of rows_xh (rows_bf16_kernel's pairs at bf16) whose blocks past `rblocks` copy `n_words` words from src to dst instead
 template<bool BF>
 __global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsigned rblocks, const uint32_t* __restrict__ src,
                                     uint32_t* __restrict__ dst, int n_words, uint32_t* __restrict__ xh) {
@@ -88,7 +88,7 @@ void pack_rows_f16(const float* x, int rows, uint16_t* xh, cudaStream_t s) {
 
 #if BASALT_CUDA_CC >= 90
 // Gate/up: up to kSmallGateUp pairs on discrete GPUs stages FP32 rows directly (32 gate + 32 up rows by 8 entries over
-// 4 stages, skipping rows_kernel); above that, rows_kernel packs f16 rows first. Discrete GPUs use full-K bulk CTA copies
+// 4 stages, skipping the f16 rows); above that the f16 rows are packed first. Discrete GPUs use full-K bulk CTA copies
 // (16 + 16 rows by 8 entries, 1 stage) up to kBulkGateUp pairs, 32 + 32 rows by 16 entries (KS=512, 2 stages, 4 producer
 // warps) up to kMidGateUp pairs, and 64 + 64 rows by 32 entries (2 stages, 4 producer warps) above. Compact integrated
 // GPUs keep full-K bulk copies at 2048 (16 + 16 rows by 8 entries below kCompactGateUp pairs, and 32 + 32 rows by 32
