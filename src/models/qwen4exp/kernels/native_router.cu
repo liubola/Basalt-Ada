@@ -800,13 +800,15 @@ __device__ __forceinline__ float gemv8_block_total(float (&a)[8]) {
     return ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
 }
 
-// Grid (n_out + 1 extra-row block when w1 is set + 1 router block) x tiles of 8 tokens, BS = 256 threads.  Blocks
-// [0, n_out) walk their weight row's pairs in the single-row MMVF's order and, beside the logits, turn their tile's
-// activation rows into the f16 words the NVFP4 tile kernels read (rows_kernel's layout and rounding; a shuffle a
-// word); the extra row's block lands it in y1 per token; the router block spins on the device counter (the kernel
-// leaves it zero), routes the window's rows with route_row and plans them with resident_plan_block.  Every logit,
-// pick and plan byte is the two-launch path's (bf16_gemv_fp32_mmvf + native_router_multi/plan).  x is the launch
-// before's output: no __restrict__, its loads stay below pdl_wait.
+// Grid (n_out + 1 extra-row block when w1 is set) x tiles of 8 tokens, BS = 256 threads.  Blocks [0, n_out) walk
+// their weight row's pairs in the single-row MMVF's order and, beside the logits, turn their tile's activation rows
+// into the f16 words the NVFP4 tile kernels read (rows_kernel's layout and rounding; a shuffle a word); the extra
+// row's block lands it in y1 per token.  Every block takes a ticket on the device counter when its work is out
+// (fenced); the block whose ticket is the last routes the window's rows with route_row and plans them with
+// resident_plan_block - no block ever waits for another to be scheduled, so resident spinners on other streams
+// cannot starve the grid.  The kernel leaves the counter zero.  Every logit, pick and plan byte is the two-launch
+// path's (bf16_gemv_fp32_mmvf + native_router_multi/plan).  x is the launch before's output: no __restrict__, its
+// loads stay below pdl_wait.
 template <int REG, int KT, bool NORM>
 __launch_bounds__(256, 1)
 __global__ void router_gemv_route(const float* x, int64_t ldx, const uint16_t* __restrict__ w, float* __restrict__ logits,
@@ -818,29 +820,6 @@ __global__ void router_gemv_route(const float* x, int64_t ldx, const uint16_t* _
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
     const int r = (int) blockIdx.x, k0 = (int) blockIdx.y * NT;
     const int rows = min(n_tok - k0, NT);
-    if (r == NOUT + (n1 > 0 ? 1 : 0)) {   // the router's block (one per launch, tile 0)
-        if (blockIdx.y != 0) return;
-        if (t == 0) {
-            while (__ldcg(ctr) < (unsigned) ((NOUT + (n1 > 0 ? 1 : 0)) * (int) gridDim.y)) __nanosleep(64);
-            *ctr = 0;
-        }
-        __syncthreads();
-        pdl_launch_dependents();
-        if (n_tok == 1) {
-            if (p.plan != nullptr) route_plan1_body<REG, KT, NORM>(logits, ids, weights, p, lane);
-            else if (warp == 0) route_row<REG, KT, NORM, true>(logits, ids, weights, lane);
-        } else {
-            for (int row = warp; row < n_tok; row += BS / 32)
-                route_row<REG, KT, NORM, true>(logits + (size_t) row * NOUT, ids + (size_t) row * KT,
-                                               weights + (size_t) row * KT, lane);
-            __syncthreads();
-            if (p.plan != nullptr)
-                resident_plan_block(t, ids, n_tok * KT, KT, p.res, p.n_expert, p.cache_base, p.slot_off, p.blob,
-                                    p.plan, p.capx, nullptr, 0, p.plan_err, p.tally, BS);
-        }
-        return;
-    }
-    if (r > NOUT || (r == NOUT && n1 == 0)) return;   // past the extra row when there is none
     const bool extra = r == NOUT;
     const uint16_t* __restrict__ wr = extra ? w1 : w + (size_t) r * (NPAIRS * 2);
     // the weights are constant data: the row's first pair is staged and the rest pulled into L2 while they arrive
@@ -885,7 +864,27 @@ __global__ void router_gemv_route(const float* x, int64_t ldx, const uint16_t* _
     }
     __threadfence();
     __syncthreads();
-    if (t == 0) atomicAdd(ctr, 1u);
+    __shared__ int elected;
+    if (t == 0) {
+        const unsigned done = atomicAdd(ctr, 1u);
+        elected = done == (unsigned) ((NOUT + (n1 > 0 ? 1 : 0)) * (int) gridDim.y) - 1;
+        if (elected) *ctr = 0;
+    }
+    __syncthreads();
+    if (!elected) return;
+    pdl_launch_dependents();
+    if (n_tok == 1) {
+        if (p.plan != nullptr) route_plan1_body<REG, KT, NORM>(logits, ids, weights, p, lane);
+        else if (warp == 0) route_row<REG, KT, NORM, true>(logits, ids, weights, lane);
+    } else {
+        for (int row = warp; row < n_tok; row += BS / 32)
+            route_row<REG, KT, NORM, true>(logits + (size_t) row * NOUT, ids + (size_t) row * KT,
+                                           weights + (size_t) row * KT, lane);
+        __syncthreads();
+        if (p.plan != nullptr)
+            resident_plan_block(t, ids, n_tok * KT, KT, p.res, p.n_expert, p.cache_base, p.slot_off, p.blob,
+                                p.plan, p.capx, nullptr, 0, p.plan_err, p.tally, BS);
+    }
 }
 
 using GemvRouteFn = void (*)(const float*, int64_t, const uint16_t*, float*, int64_t, const uint16_t*, float*,
@@ -1053,7 +1052,7 @@ void native_router_gemv(const float* x, int64_t ldx, const uint16_t* w, float* l
     ResidentPlanArgs p;
     if (plan != nullptr) p = *plan;
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
-    launch_pdl(fn, dim3((unsigned) (n_expert + n1 + 1), tiles), dim3(256), 0, static_cast<cudaStream_t>(stream),
+    launch_pdl(fn, dim3((unsigned) (n_expert + n1), tiles), dim3(256), 0, static_cast<cudaStream_t>(stream),
                x, ldx, w, logits, ldy, w1, y1, ids, weights, xh, n_tok, n1, p, ctr);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
