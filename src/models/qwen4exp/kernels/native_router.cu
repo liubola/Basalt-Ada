@@ -814,7 +814,7 @@ __global__ void router_gemv_route(const float* x, int64_t ldx, const uint16_t* _
                                   int32_t* __restrict__ ids, float* __restrict__ weights, uint16_t* __restrict__ xh,
                                   int n_tok, int n1, ResidentPlanArgs p, unsigned* ctr) {
     pdl_wait();
-    constexpr int BS = 256, NT = 8, NPAIRS = 1024, NOUT = REG * 32, WORDS = NT * 512;
+    constexpr int BS = 256, NT = 8, NPAIRS = 1024, NOUT = REG * 32, WORDS = NT * 1024;
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
     const int r = (int) blockIdx.x, k0 = (int) blockIdx.y * NT;
     const int rows = min(n_tok - k0, NT);
@@ -866,17 +866,20 @@ __global__ void router_gemv_route(const float* x, int64_t ldx, const uint16_t* _
         if (extra) y1[k0 + t] = sum;
         else logits[(size_t) (k0 + t) * ldy + r] = sum;
     }
-    if (xh != nullptr && !extra) {   // the tile's rows to f16, this block's words (row k's word (g, j) with 8g + j = r)
+    if (xh != nullptr && !extra) {   // the tile's rows to f16, this block's words (row k's word (g, j) with 8g + j = r;
+        // rows_kernel's words: uint32 at 8g + j, a half2 of x[16g + j] and x[16g + j + 8])
         for (int wl = r; wl < WORDS; wl += NOUT) {
-            const int k = wl >> 9;
+            const int k = wl >> 10;
             if (k >= rows) break;
-            const int rem = wl & 511, g2 = rem >> 3, j2 = rem & 7;
-            const int p2 = 8 * g2 + (j2 >> 1);   // the float2 holding element 16g + j (its +4 partner holds 16g + j + 8)
-            const float2 mine = reinterpret_cast<const float2*>(x + (size_t) (k0 + k) * ldx)[(size_t) ((t & 255) + ((p2 >> 8) << 8))];
-            const float other = __shfl_xor_sync(0xffffffffu, mine.x, 4);
+            const int rem = wl & 1023, g2 = rem >> 3, j2 = rem & 7;
+            const int A = 16 * g2 + j2, p2 = A >> 1;   // the float2 holding element A (its +4 partner holds A + 8,
+            // the same low or high half); A is odd for odd j, so the pair's low half is not always it
+            const float2 in2 = reinterpret_cast<const float2*>(x + (size_t) (k0 + k) * ldx)[(size_t) ((t & 255) + ((p2 >> 8) << 8))];
+            const float myv = (A & 1) ? in2.y : in2.x;
+            const float otherv = __shfl_xor_sync(0xffffffffu, myv, 4);
             if (t == (p2 & 255)) {
-                const __half2 h = __floats2half2_rn(mine.x, other);
-                xh[(size_t) (k0 + k) * 512 + rem] = *reinterpret_cast<const uint32_t*>(&h);
+                const __half2 h = __floats2half2_rn(myv, otherv);
+                reinterpret_cast<uint32_t*>(xh)[(size_t) (k0 + k) * 1024 + rem] = *reinterpret_cast<const uint32_t*>(&h);
             }
         }
     }

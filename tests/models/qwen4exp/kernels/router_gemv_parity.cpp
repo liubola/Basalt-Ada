@@ -165,6 +165,10 @@ int main() {
             xh_same = x0 == x1;
         }
         bad += !logits_same || !picks_same || !plan_same || !extra_same || !xh_same || ctr_after != 0;
+        if (!logits_same || !picks_same || !plan_same || !extra_same || !xh_same)
+            std::printf("window %d: NE %d K %d nt %d plan %d extra %d xh %d -- logits %d picks %d plan %d extra %d xh %d\n",
+                        it, NE, K, nt, (int) plan_case, (int) with_extra, (int) with_xh, (int) !logits_same,
+                        (int) !picks_same, (int) !plan_same, (int) !extra_same, (int) !xh_same);
         // the tie groups really tie in the logits (so the index rule is what the picks exercise)
         for (int e = 0; e + 3 < NE; e += 8) ties += std::memcmp(&l0[(size_t) e], &l0[(size_t) e + 1], 4 * 3) == 0;
     }
