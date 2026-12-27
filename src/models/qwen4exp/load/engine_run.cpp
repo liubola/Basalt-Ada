@@ -323,6 +323,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    // --idx-pool-fp8: the indexer's pooled keys in E4M3. The scorers, the appends and the decode window all run
+    // fp8; a 1M conversation restored from the conversation cache still stalls a verify window on the fp8 store,
+    // so serving declines the flag (a CLI run keeps it) until that path is settled.
+    if (o.idx_pool_fp8 && o.serve) {
+        basalt::log::warn("basalt", "--idx-pool-fp8 is declined under --serve (a restored 1M conversation stalls a verify window); the pooled keys stay fp32");
+        o.idx_pool_fp8 = false;
+    }
+    basalt::core::qsa_set_idx_pool_fp8(o.idx_pool_fp8);
     // --spec past the window's rows is refused here, before prompt lookup's bonus and the auto-sized cache rewrite
     // o.spec: validate_generation_options alone would read the already-narrowed value and pass --spec 100.
     if (const char* reason = cli::spec_window_error(o)) {

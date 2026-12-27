@@ -672,7 +672,9 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
             const basalt::core::QsaState& st = t.qsa_states[t.qsa_ord0 + j];
-            if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
+            if (cudaMemcpyAsync(reinterpret_cast<uint8_t*>(st.idx_pooled) +
+                                    row * (size_t) st.idx_pooled_stride * (st.idx_pool_fp8 ? 1 : 4),
+                                st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
                                 k == 0 ? nullptr : stages[k - 1]->stream) != cudaSuccess) {
                 e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
                 return {Status::Error, e};
@@ -686,7 +688,9 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
         const basalt::core::OnDevice on1(tp.dev);
         for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
             const basalt::core::QsaState& st = t.qsa_states[t.qsa_ord0 + j];
-            if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
+            if (cudaMemcpyAsync(reinterpret_cast<uint8_t*>(st.idx_pooled) +
+                                    row * (size_t) st.idx_pooled_stride * (st.idx_pool_fp8 ? 1 : 4),
+                                st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
                                 tp.stream) != cudaSuccess) {
                 e = std::string("running state (TP rank 1): ") + cudaGetErrorString(cudaGetLastError());
                 return {Status::Error, e};
