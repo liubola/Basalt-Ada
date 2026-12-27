@@ -38,7 +38,6 @@ struct Options : CommonOptions {
     std::string dump_routing;
     bool no_capture = false;          // run the layers directly instead of replaying graphs
     bool no_pool = false;             // skip the CPU expert pool: the GPU-only floor
-    bool idx_pool_fp8 = false;        ///< the QSA indexer's pooled keys stored as unit-scale fp8 E4M3 (--idx-pool-fp8)
     /// Per-stage CUDA-event timings inside the layer halves.  `--no-capture` only: an event recorded inside a
     /// stream capture is silently dropped, so the captured path cannot carry this.
     bool stage_timing = false;

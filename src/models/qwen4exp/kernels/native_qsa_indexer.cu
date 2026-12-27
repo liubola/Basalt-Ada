@@ -20,7 +20,6 @@
 
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_pool_fp8.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/throw.hpp"
 #include <cuda_runtime.h>

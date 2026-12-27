@@ -42,9 +42,6 @@ struct XorTree<C, 0> {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
-__device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
-}
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
@@ -62,11 +59,11 @@ struct SegRowMeta {
     int32_t slot, nb, id, nkv;
 };
 
-template <int NQ, bool FP8>
+template <int NQ>
 __device__ __forceinline__ void score_seg_run(const QsaSegSlot& sl, const float* __restrict__ q_idx,
                                               const SegRowMeta* __restrict__ rows, int rq0, int rlen,
                                               int64_t max_blocks, float* __restrict__ out, int local_bx, int local_gx,
-                                              std::conditional_t<FP8, uint32_t, float4>* __restrict__ ring) {
+                                              float4* __restrict__ ring) {
     constexpr int V = NQ * IDX_HEADS;   // values a lane reduces a block
     constexpr int STEP = 32 / V;        // lanes between consecutive values after the reduction
     int64_t top = -1, low = INT64_MAX;
@@ -92,7 +89,7 @@ __device__ __forceinline__ void score_seg_run(const QsaSegSlot& sl, const float*
     const bool writer = lane % (4 * STEP) == 0 && mine < rlen;
     const int64_t my_nbid = writer ? rows[rq0 + mine].nb : -1;
     const bool my_tail = writer && rows[rq0 + mine].nkv % R != 0;
-    const void* __restrict__ pooled = sl.pooled;
+    const float* __restrict__ pooled = sl.pooled;
     const float* __restrict__ dead = sl.dead;
     const int64_t ps = sl.pooled_stride;
     float* __restrict__ out_r = out + (size_t) rq0 * max_blocks;
@@ -121,23 +118,16 @@ __device__ __forceinline__ void score_seg_run(const QsaSegSlot& sl, const float*
             out_r[(size_t) mine * max_blocks + b] = sc;
         }
     };
-    const auto issue = [&](std::conditional_t<FP8, uint32_t, float4>* dst, int64_t k) {
-        if (k < top && k < max_blocks) {
-            if constexpr (FP8) cp_async4(dst, static_cast<const uint8_t*>(pooled) + (k * ps + lane * 4));
-            else cp_async16(dst, static_cast<const float*>(pooled) + k * ps + lane * 4);
-        }
+    const auto issue = [&](float4* dst, int64_t k) {
+        if (k < top && k < max_blocks) cp_async16(dst, pooled + k * ps + lane * 4);
         cp_async_commit();
     };
-    auto my = ring + threadIdx.x;
+    float4* my = ring + threadIdx.x;
 #pragma unroll
     for (int i = 0; i < SEG_DEPTH; ++i) issue(my + i * SEG_WARPS * 32, b + i * wstride);
     for (int slot = 0; b <= lim; b += wstride, slot = slot + 1 == SEG_DEPTH ? 0 : slot + 1) {
         cp_async_wait<SEG_DEPTH - 1>();
-        const float4 cur = b == top ? *reinterpret_cast<const float4*>(dead + lane * 4)
-                                    : [&] {
-        if constexpr (FP8) return qsa_fp8_load4(my[slot * SEG_WARPS * 32]);
-        else return my[slot * SEG_WARPS * 32];
-    }();
+        const float4 cur = b == top ? *reinterpret_cast<const float4*>(dead + lane * 4) : my[slot * SEG_WARPS * 32];
         issue(my + slot * SEG_WARPS * 32, b + SEG_DEPTH * wstride);
         if (b < low || b == top) score_as(cur, std::false_type{});
         else score_as(cur, std::true_type{});
@@ -145,7 +135,6 @@ __device__ __forceinline__ void score_seg_run(const QsaSegSlot& sl, const float*
     cp_async_wait<0>();
 }
 
-template <bool FP8>
 __global__ void __launch_bounds__(SEG_WARPS * 32, 2) block_scores_seg_kernel(QsaSegTable tab,
                                                                              const float* __restrict__ q_idx,
                                                                              const int32_t* __restrict__ steps, int nq,
@@ -155,7 +144,7 @@ __global__ void __launch_bounds__(SEG_WARPS * 32, 2) block_scores_seg_kernel(Qsa
     pdl_launch_dependents();
     pdl_wait();
     if (nq <= 0 || max_blocks <= 0) return;
-    __shared__ __align__(16) std::conditional_t<FP8, uint32_t, float4> s_ring[SEG_DEPTH * SEG_WARPS * 32];
+    __shared__ __align__(16) float4 s_ring[SEG_DEPTH * SEG_WARPS * 32];
     __shared__ SegRowMeta s_meta[kSegPlanMax];
     __shared__ int32_t s_slot[kSegPlanMax];
     __shared__ int32_t s_rq0[kSegPlanMax];
@@ -223,8 +212,8 @@ __global__ void __launch_bounds__(SEG_WARPS * 32, 2) block_scores_seg_kernel(Qsa
     for (int m = first; m < M; m += (int) gridDim.x) {
         const QsaSegSlot& sl = tab.slots[s_slot[m]];
         const int rq0 = s_rq0[m], rlen = s_rlen[m];
-        if (rlen <= 4) score_seg_run<4, FP8>(sl, q_idx, s_meta, rq0, rlen, max_blocks, out, local_bx, local_gx, s_ring);
-        else score_seg_run<8, FP8>(sl, q_idx, s_meta, rq0, rlen, max_blocks, out, local_bx, local_gx, s_ring);
+        if (rlen <= 4) score_seg_run<4>(sl, q_idx, s_meta, rq0, rlen, max_blocks, out, local_bx, local_gx, s_ring);
+        else score_seg_run<8>(sl, q_idx, s_meta, rq0, rlen, max_blocks, out, local_bx, local_gx, s_ring);
     }
 }
 
@@ -234,8 +223,8 @@ __global__ void __launch_bounds__(SEG_WARPS * 32, 2) block_scores_seg_kernel(Qsa
 // lane through shared memory (cp.async), for a launch whose CTAs share the SMs' key reads with another CTA row. Per
 // (block, query) the sums are block_scores_kernel's bit for bit. CTA row y takes the call's queries [y NQ, y NQ + NQ),
 // so a launch of gridDim.y rows scores up to gridDim.y NQ queries.
-template <int NQ, int D, bool FP8>
-__global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(const void* __restrict__ pooled, int64_t ps,
+template <int NQ, int D>
+__global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(const float* __restrict__ pooled, int64_t ps,
                                                                               const float* __restrict__ dead,
                                                                               const float* __restrict__ q_idx,
                                                                               const int32_t* __restrict__ steps, int nq,
@@ -243,7 +232,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
                                                                               int skip_identity) {
     constexpr int V = NQ * IDX_HEADS;   // values a lane reduces a block
     constexpr int STEP = 32 / V;        // lanes between consecutive values after the reduction
-    __shared__ __align__(16) std::conditional_t<FP8, uint32_t, float4> ring[(D > 0 ? D : 1) * SCORE_WARPS * 32];
+    __shared__ __align__(16) float4 ring[(D > 0 ? D : 1) * SCORE_WARPS * 32];
     pdl_launch_dependents();
     pdl_wait();
     if (skip_identity) {
@@ -313,33 +302,25 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32, 2) block_scores_rg_kernel(co
         else score_as(key, std::true_type{});
     };
     if constexpr (D > 0) {
-        auto my = ring + threadIdx.x;   // slot i at my[i * SCORE_WARPS * 32]
-        const auto fill = [&](int slot, int64_t k) {
-            if (k <= lim) {
-                if constexpr (FP8) cp_async4(my + slot * SCORE_WARPS * 32,
-                                             static_cast<const uint8_t*>(pooled) + (k * ps + lane * 4));
-                else cp_async16(my + slot * SCORE_WARPS * 32,
-                                static_cast<const float*>(pooled) + k * ps + lane * 4);
-            }
-            cp_async_commit();
-        };
+        float4* my = ring + threadIdx.x;   // slot i at my[i * SCORE_WARPS * 32]
 #pragma unroll
-        for (int i = 0; i < D; ++i) fill(i, b + i * wstride);
+        for (int i = 0; i < D; ++i) {
+            if (b + i * wstride <= lim) cp_async16(my + i * SCORE_WARPS * 32, pooled + (b + i * wstride) * ps + lane * 4);
+            cp_async_commit();
+        }
         for (int slot = 0; b <= lim; b += wstride, slot = slot + 1 == D ? 0 : slot + 1) {
             cp_async_wait<D - 1>();   // this block's row has landed
-            score([&] {
-                if constexpr (FP8) return qsa_fp8_load4(my[slot * SCORE_WARPS * 32]);
-                else return my[slot * SCORE_WARPS * 32];
-            }());
+            score(my[slot * SCORE_WARPS * 32]);
             // the slot is refilled after the score's store, which waits for the row read from it
-            fill(slot, b + D * wstride);
+            if (b + D * wstride <= lim) cp_async16(my + slot * SCORE_WARPS * 32, pooled + (b + D * wstride) * ps + lane * 4);
+            cp_async_commit();
         }
         cp_async_wait<0>();
     } else {
-        float4 kp = pooled_load4<FP8>(pooled, b * ps + lane * 4);
+        float4 kp = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
         for (; b <= lim; b += wstride) {
             const float4 cur = kp;
-            if (b + wstride <= lim) kp = pooled_load4<FP8>(pooled, (b + wstride) * ps + lane * 4);
+            if (b + wstride <= lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
             score(cur);
         }
     }

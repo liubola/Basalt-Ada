@@ -11,7 +11,6 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_pool_fp8.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "smem_opt_in.cuh"
@@ -20,7 +19,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstdio>
 #include <mutex>
 
 namespace basalt::kernels {
@@ -61,22 +59,13 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
             launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
                        (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         };
-        if (qsa_pool_fp8()) {
-            if (nq == 1) go(block_scores_rg_kernel<1, 0, true>, g);
-            else if (nq <= 2) go(block_scores_rg_kernel<2, 0, true>, g);
-            else if (nq <= 4) go(block_scores_rg_kernel<4, 0, true>, g);
-            else {
-                const unsigned rows = (unsigned) ((nq + 3) / 4);
-                go(block_scores_rg_kernel<4, 4, true>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows));
-            }
-        } else {
-            if (nq == 1) go(block_scores_rg_kernel<1, 0, false>, g);
-            else if (nq <= 2) go(block_scores_rg_kernel<2, 0, false>, g);
-            else if (nq <= 4) go(block_scores_rg_kernel<4, 0, false>, g);
-            else {
-                const unsigned rows = (unsigned) ((nq + 3) / 4);
-                go(block_scores_rg_kernel<4, 4, false>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows));
-            }
+        if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
+        else if (nq <= 2) go(block_scores_rg_kernel<2, 0>, g);
+        else if (nq <= 4) go(block_scores_rg_kernel<4, 0>, g);
+        else {   // rows of four queries side by side, the grid's CTAs split between them, reading the same key rows: each
+                 // lane keeps four rows in flight
+            const unsigned rows = (unsigned) ((nq + 3) / 4);
+            go(block_scores_rg_kernel<4, 4>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows));
         }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores rg: %s", cudaGetErrorString(e)); core::end_engine(1); }
@@ -84,12 +73,8 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
-    if (qsa_pool_fp8())
-        block_scores_kernel<true><<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks,
-                                                                                        scores);
-    else
-        block_scores_kernel<false><<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks,
-                                                                                         scores);
+    block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks,
+                                                                              scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
@@ -108,20 +93,14 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
     }
     if (max_blocks <= 0) return;
     const unsigned gx = (unsigned) score_grid_ctas();
-    const bool fp8 = qsa_pool_fp8();
     for (int64_t off = 0; off < nq; off += kSegPlanMax) {
         QsaSegTable sub = t;
         sub.rows = t.rows + off;
         sub.n_rows = t.n_rows - (int) off;
         const int chunk = (int) (nq - off < kSegPlanMax ? nq - off : kSegPlanMax);
-        if (fp8)
-            launch_pdl(block_scores_seg_kernel<true>, dim3(gx), dim3(SEG_WARPS * 32), 0, (cudaStream_t) stream, sub,
-                       q_idx + (size_t) off * IDX_HEADS * IDX_DIM, steps + (size_t) off * kStepCount, chunk, max_blocks,
-                       scores + (size_t) off * max_blocks, skip_identity ? 1 : 0);
-        else
-            launch_pdl(block_scores_seg_kernel<false>, dim3(gx), dim3(SEG_WARPS * 32), 0, (cudaStream_t) stream, sub,
-                       q_idx + (size_t) off * IDX_HEADS * IDX_DIM, steps + (size_t) off * kStepCount, chunk, max_blocks,
-                       scores + (size_t) off * max_blocks, skip_identity ? 1 : 0);
+        launch_pdl(block_scores_seg_kernel, dim3(gx), dim3(SEG_WARPS * 32), 0, (cudaStream_t) stream, sub,
+                   q_idx + (size_t) off * IDX_HEADS * IDX_DIM, steps + (size_t) off * kStepCount, chunk, max_blocks,
+                   scores + (size_t) off * max_blocks, skip_identity ? 1 : 0);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); core::end_engine(1); }
@@ -143,21 +122,17 @@ bool tc_device_ok() {
         cc_major[dev].store(major, std::memory_order_release);
     }
     if (major < 8) return false;
-    static std::atomic<bool> attr[64][2];   // [device][the pooled dtype the opt-in was for]
-    const int fp8 = qsa_pool_fp8() ? 1 : 0;
-    if (!attr[dev][fp8].load(std::memory_order_acquire)) {
+    static std::atomic<bool> attr[64];
+    if (!attr[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
-        if (!attr[dev][fp8].load(std::memory_order_relaxed)) {
+        if (!attr[dev].load(std::memory_order_relaxed)) {
             const int bytes = (TC_QT * TC_QS + TC_NB * TC_KS) * (int) sizeof(float);
-            const cudaError_t e = fp8 ? cudaFuncSetAttribute(block_scores_tc_kernel<true>,
-                                                             cudaFuncAttributeMaxDynamicSharedMemorySize, bytes)
-                                      : cudaFuncSetAttribute(block_scores_tc_kernel<false>,
-                                                             cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-            if (e != cudaSuccess) {
+            if (cudaFuncSetAttribute(block_scores_tc_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+                cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
-            attr[dev][fp8].store(true, std::memory_order_release);
+            attr[dev].store(true, std::memory_order_release);
         }
     }
     return true;
@@ -173,12 +148,8 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t per = (int64_t) TC_NB * TC_ITER;
     const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + TC_QT - 1) / TC_QT));
-    if (qsa_pool_fp8())
-        block_scores_tc_kernel<true><<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach,
-                                                                                  scores);
-    else
-        block_scores_tc_kernel<false><<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach,
-                                                                                   scores);
+    block_scores_tc_kernel<<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach,
+                                                                         scores);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_tc: %s", cudaGetErrorString(e)); core::end_engine(1); }
@@ -187,19 +158,16 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
 
 bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || !tc_device_ok()) return false;
-    static std::atomic<bool> attr[64][2];   // [device][the pooled dtype the opt-in was for]
+    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
-    const int fp8 = qsa_pool_fp8() ? 1 : 0;
-    if (!attr[dev][fp8].load(std::memory_order_acquire)) {
-        const cudaError_t e = fp8 ? cudaFuncSetAttribute(block_scores_bf16_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM)
-                                  : cudaFuncSetAttribute(block_scores_bf16_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM);
-        if (e != cudaSuccess) {
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        attr[dev][fp8].store(true, std::memory_order_release);
+        attr[dev].store(true, std::memory_order_release);
     }
     return true;
 }
@@ -209,20 +177,17 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT) return false;
     if (!tc_device_ok()) return false;
-    static std::atomic<bool> attr[64][2];   // [device][the pooled dtype the opt-in was for]
+    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
-    const bool fp8 = qsa_pool_fp8();
-    const int dpi = fp8 ? 1 : 0;
-    if (!attr[dev][dpi].load(std::memory_order_acquire)) {
-        const cudaError_t se = fp8 ? cudaFuncSetAttribute(block_scores_bf16_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM)
-                                   : cudaFuncSetAttribute(block_scores_bf16_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM);
-        if (se != cudaSuccess) {
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
+            cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        attr[dev][dpi].store(true, std::memory_order_release);
+        attr[dev].store(true, std::memory_order_release);
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     int sms = 0;
@@ -232,12 +197,8 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
-    if (fp8)
-        block_scores_bf16_kernel<true><<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
-            pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
-    else
-        block_scores_bf16_kernel<false><<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
-            pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
+        pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

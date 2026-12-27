@@ -4,7 +4,6 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
-#include "basalt/models/qwen4exp/kernels/qsa_pool_fp8.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
@@ -63,13 +62,10 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated,
          cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
-    const unsigned pooled_elem = st.idx_pool_fp8 ? 1u : 4u;   // the pooled rows' element: fp32 or one E4M3 code.
-    // A snapshot taken under the other dtype has a different payload size here and is refused at restore
-    // (conversation_kv_validate: "invalid K/V payload size"); conversion between them is not attempted.
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, pooled_elem})) {
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -196,7 +192,7 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
 void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size_t& page, size_t& stride) {
     if (i == 4) {
         page = l.pooled_rows > 0 && bytes ? bytes / (size_t) l.pooled_rows : 0;
-        stride = page != 0 ? (size_t) st.idx_pooled_stride * (st.idx_pool_fp8 ? 1u : 4u) : 0;
+        stride = page != 0 ? (size_t) st.idx_pooled_stride * sizeof(float) : 0;
         return;
     }
     page = l.cells > 0 && bytes ? bytes / (size_t) (l.cells / l.page_size) : 0;
@@ -262,7 +258,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * (st.idx_pool_fp8 ? 1u : 4u) : 0)
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         dst[i]->resize_for_overwrite(sizes[i], pool, compact_growth);   // every new byte is copied in below

@@ -59,14 +59,13 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows, bool idx_pool_fp8) {
+    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
         basalt::core::qsa_set_kv_resident(resident);
         basalt::core::qsa_set_kv_disk_dir(disk_dir);
-        basalt::core::qsa_set_idx_pool_fp8(idx_pool_fp8);   // the run's pooled-key dtype: every ask sizes in it
         // the streamed KV's floor and the disk's staging follow the window this run resolves
         basalt::core::qsa_set_kv_window_rows(window_rows);
     }
@@ -77,7 +76,6 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_k8v5(false);
         basalt::core::qsa_set_kv_resident(0);
         basalt::core::qsa_set_kv_disk_dir("");
-        basalt::core::qsa_set_idx_pool_fp8(false);
         basalt::core::qsa_set_kv_window_rows(0);   // back to main's 8
     }
 };
@@ -562,11 +560,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's.  The window width follows the asked batch: if the run's slots fall back to solo, the start narrows
     // --spec back to this window (sessions.cpp) and never widens past it, so no run outgrows the sized page tables
-    // the engine declines --idx-pool-fp8 when the elastic KV is on (sessions.cpp): plan the same decline, so the
-    // floor is sized in the dtype the run really uses
-    // --idx-pool-fp8 is a CLI-run flag (the engine declines it under --serve); a plan of a serve run is fp32-sized
-    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o),
-                                 raw_o.idx_pool_fp8 && !raw_o.serve);
+    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o));
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
