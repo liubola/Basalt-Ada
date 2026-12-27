@@ -31,6 +31,7 @@ static void tile_destinations(LayerCase& c, int rows, int blobs) {
         // Put the canary on the launch stream too, so a late host copy cannot overwrite the kernel's output.
         ck(cudaMemsetAsync(c.d_parts, 0xff, elements * sizeof(float), s), "tile canary");
         K::dec_moe_route(route, s);
+        if (c.L.gu_type != 46) moe::rows_xh(c.L, c.dv[0].x, rows, xh, nullptr, nullptr, 0, s);
         moe::gate_up_tile(ex, plan, c.dv[0].x, rows, xh, h, s);
         moe::down_tile(ex, plan, h, c.d_parts, s);
         ck(cudaStreamSynchronize(s), "tile destinations");

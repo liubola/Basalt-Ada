@@ -10,6 +10,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -316,9 +317,13 @@ int main(int argc, char** argv) {
                            int t0, int n, const std::vector<int32_t>& gi, std::vector<float>& y, std::vector<float>& hp,
                            bool pdl = false, bool first_plain = false) {
             int32_t* dgi = up(gi);
-            CK(cudaMemsetAsync(xh, 0, (size_t) n * H * 2, nullptr));
             CK(cudaMemsetAsync(th, 0, (size_t) n * K * ff_cur * 2, nullptr));
             CK(cudaMemsetAsync(ty, 0, (size_t) n * K * H * 4, nullptr));
+            {   // the f16 rows the tile kernels read (the producer's own pack since gate_up_tile stopped packing)
+                const basalt::kernels::NativeExpertLayout L =
+                    basalt::kernels::native_expert_layout(ex_cur.type, ex_cur.type, ex_cur.hidden, ex_cur.ff);
+                moe::rows_xh(L, x_dev + (size_t) t0 * H, n, xh, nullptr, nullptr, 0, nullptr);
+            }
             basalt::kernels::moe_plan(dgi, n, K, E, dtb_cur, tptr, tst, tng, tdst, ttok, nullptr);
             const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, n * K};
             {
@@ -403,8 +408,12 @@ int main(int argc, char** argv) {
         auto bench_tile = [&](int rows, int spread, const std::vector<int32_t>& gi, const float* x_dev) {
             int32_t* dgi = up(gi);
             const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K};
+            const basalt::kernels::NativeExpertLayout L =
+                basalt::kernels::native_expert_layout(ex.type, ex.type, ex.hidden, ex.ff);
+            auto pack = [&] { moe::rows_xh(L, x_dev, rows, xh, nullptr, nullptr, 0, nullptr); };
             auto fn = [&] {
                 basalt::kernels::moe_plan(dgi, rows, K, E, dtb, tptr, tst, tng, tdst, ttok, nullptr);
+                pack();
                 moe::gate_up_tile(ex, tp, x_dev, rows, xh, th, nullptr);
                 moe::down_tile(ex, tp, th, ty, nullptr);
             };
@@ -430,7 +439,7 @@ int main(int argc, char** argv) {
                 cudaEventElapsedTime(&t, a, b);
                 return 10.0 * t;
             };
-            const double tg = time1([&] { moe::gate_up_tile(ex, tp, x_dev, rows, xh, th, nullptr); });
+            const double tg = time1([&] { pack(); moe::gate_up_tile(ex, tp, x_dev, rows, xh, th, nullptr); });
             const double td = time1([&] { moe::down_tile(ex, tp, th, ty, nullptr); });
             std::printf("  %3d rows, experts from %3d: %8.1f us  %7.1f GB/s of expert weights (gate_up %.1f us %.0f GB/s, down %.1f us %.0f GB/s)\n",
                         rows, spread, 10.0 * ms, distinct * 3 * mat_bytes / (10.0 * ms) * 1e-3, tg, distinct * 2 * mat_bytes / tg * 1e-3, td,

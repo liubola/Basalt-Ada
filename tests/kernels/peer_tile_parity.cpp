@@ -119,6 +119,7 @@ std::vector<float> run(const Call& c, int dev, Path path) {
     if (path == kMain) {
         moe::Experts ex{blobs, c.stride, E, n_embd, n_ff};
         ex.type = c.L.gu_type;
+        moe::rows_xh(c.L, dx, kRows, (uint16_t*) xh, nullptr, nullptr, 0, nullptr);
         moe::gate_up_tile(ex, tp, dx, kRows, (uint16_t*) xh, (uint16_t*) scratch, nullptr);
         moe::down_tile(ex, tp, (const uint16_t*) scratch, dy, nullptr);
     } else if (path == kLayout) {

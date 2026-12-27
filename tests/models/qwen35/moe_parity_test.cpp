@@ -4,6 +4,7 @@
 //   qwen35_moe_parity_test PACK.basalt [rows]     (skipped, exit 77, without a pack)
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -95,6 +96,10 @@ int main(int argc, char** argv) {
         CK(cudaMemcpy(dblobs, blobs.data(), blobs.size() * 8, cudaMemcpyHostToDevice));
         basalt::kernels::moe_plan(didx, N, K, E, dblobs, dptr, dstart, dng, ddst, dtok, nullptr);
         const moe::TilePlan tp{dptr, dstart, dng, ddst, dtok, P};
+        {   // the f16 rows (the producer's pack since gate_up_tile stopped packing)
+            const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(ex.type, ex.type, H, F);
+            moe::rows_xh(L, dx, N, dxh, nullptr, nullptr, 0, nullptr);
+        }
         moe::gate_up_tile(ex, tp, dx, N, dxh, dhw, nullptr);
         moe::down_tile(ex, tp, dhw, dy_old, nullptr);
         CK(cudaDeviceSynchronize());

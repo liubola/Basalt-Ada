@@ -42,19 +42,6 @@ void check_err(cudaError_t e, const char* what) {
 
 void check(const char* what) { check_err(cudaGetLastError(), what); }
 
-// a thread a pair of one 16-value group: values j and j + 8 as one f16 word at the group's word j
-__global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh, bool pdl) {
-    if (pdl) {
-        pdl_wait();
-        pdl_launch_dependents();
-    }
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= words) return;
-    const int g = i >> 3, j = i & 7;
-    const __half2 h = __floats2half2_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
-    xh[i] = *reinterpret_cast<const uint32_t*>(&h);
-}
-
 // the same pairs as one bf16 word (the MXFP8 products' activations)
 __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
     pdl_wait();
@@ -64,6 +51,39 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
     const int g = i >> 3, j = i & 7;
     const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// rows_kernel / rows_bf16_kernel whose blocks past `rblocks` copy `n_words` words from src to dst instead
+template<bool BF>
+__global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsigned rblocks, const uint32_t* __restrict__ src,
+                                    uint32_t* __restrict__ dst, int n_words, uint32_t* __restrict__ xh) {
+    if (blockIdx.x >= rblocks) {
+        const int w = (int) (blockIdx.x - rblocks) * blockDim.x + threadIdx.x;
+        if (w < n_words) dst[w] = src[w];
+        return;
+    }
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= words) return;
+    const int g = i >> 3, j = i & 7;
+    uint32_t v;
+    if constexpr (BF) {
+        const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+        v = *reinterpret_cast<const uint32_t*>(&h);
+    } else {
+        const __half2 h = __floats2half2_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+        v = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    xh[i] = v;
+}
+
+// the f16 rows the tile kernels read (rows_kernel's pairs), for the branches that still pack here (CC >= 90)
+void pack_rows_f16(const float* x, int rows, uint16_t* xh, cudaStream_t s) {
+    const int words = rows * kHidden / 2;
+    if (words <= 0) return;
+    const unsigned blocks = (unsigned) ((words + 255) / 256);
+    rows_xh_copy_kernel<false><<<blocks, 256, 0, s>>>(x, words, blocks, nullptr, nullptr, 0,
+                                                      reinterpret_cast<uint32_t*>(xh));
+    check("moe pack_rows_f16");
 }
 
 #if BASALT_CUDA_CC >= 90
@@ -174,13 +194,6 @@ void launch_tile(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... arg
     launch_tile_sized<Kernel>(grid, block, smem, s, args...);
 }
 
-void launch_rows_f16(const float* x, int rows, int hidden, uint16_t* xh, cudaStream_t s) {
-    const int words = rows * hidden / 2;
-    if (words <= 0) return;
-    launch_tile<rows_kernel>(dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
-                             reinterpret_cast<uint32_t*>(xh));
-}
-
 template<class C, int TY = xt::kMxfp8, int H = kHidden>
 void cp_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
@@ -248,7 +261,7 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
                    cudaStream_t s) {
     constexpr bool bulk = H == kHidden;   // the full-K bulk shapes are 2048 only
     if (compact_sm()) {
-        launch_rows_f16(x, rows, H, xh, s);
+        pack_rows_f16(x, rows, xh, s);
         if constexpr (bulk) {
             if (p.pairs < kCompactGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
             else gate_up_one<GateUpWideCompact>(e, p, xh, h, s);
@@ -260,7 +273,7 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
     } else if (p.pairs <= (bulk ? kSmallGateUp : kBulkGateUp)) {
         gate_up_one<GateUpSmall<H>>(e, p, x, h, s);   // 3072: the FP32-row shape takes the bulk band too
     } else {
-        launch_rows_f16(x, rows, H, xh, s);
+        pack_rows_f16(x, rows, xh, s);
         if (bulk && p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid<H>>(e, p, xh, h, s);
         else gate_up_one<GateUp<H>>(e, p, xh, h, s);
@@ -294,7 +307,6 @@ template<int H>
 void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h,
                    cudaStream_t s) {
     constexpr int kNvDeep = 8;
-    launch_rows_f16(x, rows, H, xh, s);
     if (p.pairs < kNvDeep) cp_gate_up_one<Nv<H, 8, 64, 3>, xt::kNvfp4, H>(e, p, xh, h, s);
     else if (p.pairs < kMxMid) cp_gate_up_one<Nv<H, 8, 64, 8>, xt::kNvfp4, H>(e, p, xh, h, s);
     else if (p.pairs < kMxWide) cp_gate_up_one<Nv<H, 16, 128, 2>, xt::kNvfp4, H>(e, p, xh, h, s);
@@ -418,29 +430,6 @@ void layout_down_by_pairs(const NativeExpertLayout& L, int n_expert, const TileP
     } else {
         layout_down_one<TY, KH, KF, LWide<TY, KF>>(L, n_expert, p, h, y, s);
     }
-}
-
-// rows_kernel / rows_bf16_kernel whose blocks past `rblocks` copy `n_words` words from src to dst instead
-template<bool BF>
-__global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsigned rblocks, const uint32_t* __restrict__ src,
-                                    uint32_t* __restrict__ dst, int n_words, uint32_t* __restrict__ xh) {
-    if (blockIdx.x >= rblocks) {
-        const int w = (int) (blockIdx.x - rblocks) * blockDim.x + threadIdx.x;
-        if (w < n_words) dst[w] = src[w];
-        return;
-    }
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= words) return;
-    const int g = i >> 3, j = i & 7;
-    uint32_t v;
-    if constexpr (BF) {
-        const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
-        v = *reinterpret_cast<const uint32_t*>(&h);
-    } else {
-        const __half2 h = __floats2half2_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
-        v = *reinterpret_cast<const uint32_t*>(&h);
-    }
-    xh[i] = v;
 }
 
 bool layout_dims_ok(const NativeExpertLayout& L) {

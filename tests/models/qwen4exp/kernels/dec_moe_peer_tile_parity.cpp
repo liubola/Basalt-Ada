@@ -206,6 +206,7 @@ int main() {
             moe::Experts ex;
             ex.n_expert = NE; ex.hidden = H; ex.ff = F; ex.type = 40;
             const moe::TilePlan tp{d_ptr, d_start, d_ng, d_dst, d_tok, n};
+            moe::rows_xh(L, d_x, w.T, d_xh, nullptr, nullptr, 0, s);
             moe::gate_up_tile(ex, tp, d_x, w.T, d_xh, d_h, s);
             moe::down_tile(ex, tp, d_h, d_y, s);
             ck(cudaDeviceSynchronize(), "tile call");

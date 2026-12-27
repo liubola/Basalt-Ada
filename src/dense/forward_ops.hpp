@@ -407,6 +407,13 @@ static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const fl
         } else {
             kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
             const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
+#if BASALT_CUDA_CC < 90
+            if (ex.type != 46) {   // the NVFP4 tile kernels' f16 rows: packed by the producer (MXFP8 packs bf16 itself)
+                const basalt::kernels::NativeExpertLayout el =
+                    basalt::kernels::native_expert_layout(ex.type, ex.type, ex.hidden, ex.ff);
+                kernels::moe::rows_xh(el, x, n, ms.xh, nullptr, nullptr, 0, s);
+            }
+#endif
             kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
             kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
             if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);

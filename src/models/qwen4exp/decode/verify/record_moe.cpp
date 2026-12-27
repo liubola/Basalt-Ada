@@ -84,6 +84,13 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         ex.ff = (int) f.n_ff;
         ex.type = tty;
         const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+#if BASALT_CUDA_CC < 90
+        if (ex.type == 40 && !v_.xh_from_router_) {   // the fused router packed the rows (NVFP4 reads them);
+            // every other path packs them here (the tile kernels read the f16 rows only)
+            const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+            basalt::kernels::moe::rows_xh(L, v_.mixed_, n, v_.xh16_, nullptr, nullptr, 0, cs);
+        }
+#endif
         uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
