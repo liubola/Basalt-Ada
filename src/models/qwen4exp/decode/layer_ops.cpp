@@ -192,9 +192,13 @@ basalt::kernels::native_q8_1_bytes((int) g.n_embd, 1),
 // dense_q8_1
 4,
 // route_ctr
+16,
+// sh_g1
 };    uint64_t total = 0;    for (uint64_t v : parts) total += (v + 15) & ~(uint64_t) 15;    return total;}
-uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        basalt::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),        (uint64_t) g.n_ff * 4, (uint64_t) g.n_ff * 4, basalt::kernels::native_q8_1_bytes((int) g.n_embd, 1), 4,    };    uint8_t* p = (uint8_t*) base;    void* ptr[13];    uint64_t total = 0;    for (int i = 0; i < 13; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    b.dense_gate = (float*) ptr[9];    b.dense_up = (float*) ptr[10];    b.dense_q8_1 = (uint8_t*) ptr[11];    b.route_ctr = (unsigned*) ptr[12];    return total;}
+uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        basalt::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),        (uint64_t) g.n_ff * 4, (uint64_t) g.n_ff * 4, basalt::kernels::native_q8_1_bytes((int) g.n_embd, 1), 4, 16,    };    uint8_t* p = (uint8_t*) base;    void* ptr[14];    uint64_t total = 0;    for (int i = 0; i < 14; ++i) {        ptr[i] = p;        const uint64_t al = (parts[i] + 15) & ~(uint64_t) 15;        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    b.dense_gate = (float*) ptr[9];    b.dense_up = (float*) ptr[10];    b.dense_q8_1 = (uint8_t*) ptr[11];    b.route_ctr = (unsigned*) ptr[12];    b.sh_g1 = (float*) ptr[13];    b.route_k = (int) k;    return total;}
 bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    if (g.dense()) return true;        using namespace basalt::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
+const WeightRef* w_ginp = v.get("ffn_gate_inp_shexp.weight");
+const uint16_t* w_extra = w_ginp != nullptr && w_ginp->bytes == (uint64_t) g.n_embd * 2 && ((uintptr_t) w_ginp->data & 3u) == 0 ? (const uint16_t*) w_ginp->data : nullptr;
 // ---- the router's activation.  The router's weight is BF16 and that is the one the Python reference singles out.
 // ---- logits = ffn_gate_inp @ x.  The weight is BF16, so this is the BF16 MMVF and not `s_gemv`; using the fp16
 // activation here instead is an error that flips a selection.
@@ -202,9 +206,9 @@ project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert
 // ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
 // the fused router is built for 512 or 256 experts and 10 or 8 picks; anything else takes the generic top-k kernel
 if (native_router_gemv_supported(g.n_embd, g.n_expert, k) && g.norm_topk) {
-    try { native_router_gemv(x, g.n_embd, (const uint16_t*) w_router->data, b.logits, g.n_expert, nullptr, nullptr,
-                             b.ids, b.weights, nullptr, 1, g.n_embd, (int) g.n_expert, (int) k, g.norm_topk,
-                             nullptr, b.route_ctr, stream); }
+    try { native_router_gemv(x, g.n_embd, (const uint16_t*) w_router->data, b.logits, g.n_expert, w_extra,
+                             w_extra != nullptr ? b.sh_g1 : nullptr, b.ids, b.weights, nullptr, 1, g.n_embd,
+                             (int) g.n_expert, (int) k, g.norm_topk, nullptr, b.route_ctr, stream); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 } else if (native_router_supported(g.n_expert, k) && g.norm_topk) {
     try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream); }
@@ -242,11 +246,18 @@ if (!w_sgate->native_data || !w_sup->native_data) {
     // The NativeDense owner publishes one shared workspace for this ordered session stream.
     native.q8_1 = w_sgate->native_q8_1 ? w_sgate->native_q8_1 :
                   w_sup->native_q8_1 ? w_sup->native_q8_1 : w_sdown->native_q8_1;
+    // the fused router's extra row already holds the scalar gate's input (bitwise the MMVF's dot) when it ran;
+    // the q6k one-token path dots the gate itself, so it keeps its weight
+    const bool g_from_router = b.sh_g1 != nullptr && w_ginp->bytes == (uint64_t) g.n_embd * 2 &&
+                               native_router_gemv_supported(g.n_embd, g.n_expert, b.route_k) && g.norm_topk &&
+                               !native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
+                                                    (int) g.n_embd, (int) g.ffn_width());
     try {
         shared_expert(b.x_q8_0, b.x_q8k, f_gate, p_gate.codes, p_gate.scales, p_gate.offset,
                       f_up, p_up.codes, p_up.scales, p_up.offset, f_down, p_down.codes, p_down.scales,
-                      p_down.offset, (const uint16_t*) w_ginp->data, b.sh_scratch, b.shared,
-                      g.n_embd, g.n_ff, /*tpr=*/32, stream, x, &native);
+                      p_down.offset, g_from_router ? nullptr : (const uint16_t*) w_ginp->data, b.sh_scratch,
+                      b.shared, g.n_embd, g.n_ff, /*tpr=*/32, stream, x, &native,
+                      g_from_router ? b.sh_g1 : nullptr);
     } catch (const std::exception& error) {
         err = v.name("shared_expert") + ": " + error.what();
         return false;

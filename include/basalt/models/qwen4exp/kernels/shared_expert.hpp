@@ -61,7 +61,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
                    const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32 = nullptr,
-                   const NativeSharedWeights* native = nullptr);
+                   const NativeSharedWeights* native = nullptr, const float* g_ready = nullptr);
 
 /// The shared expert for `n_tok` <= 8 tokens (a verify window) with all three projections native:
 /// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.

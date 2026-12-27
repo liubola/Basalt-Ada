@@ -235,7 +235,7 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    const SForm& down_form, const uint8_t* down_codes, const float* down_scales,
                    const float* down_off, const uint16_t* gate_inp_bf16, float* scratch, float* out,
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
-                   const NativeSharedWeights* native) {
+                   const NativeSharedWeights* native, const float* g_ready) {
     if (n_embd <= 0 || n_ff <= 0) return;
     const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
     const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
@@ -325,9 +325,14 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
     }
 
     // the per-token scalar gate, then the multiply.  Note the gate is computed from `x`, the ORIGINAL hidden
-    // state, not from anything the expert produced.  The dot is the FP32-activation BF16 MMVF.
-    bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
-    sigmoid_scale_rows_kernel<<<dim3(g_embd, 1u), THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
+    // state, not from anything the expert produced.  The dot is the FP32-activation BF16 MMVF - or the fused
+    // router's extra row already holds it (g_ready), so only the multiply runs.
+    if (g_ready != nullptr) {
+        sigmoid_scale_rows_kernel<<<dim3(g_embd, 1u), THREADS, 0, (cudaStream_t) stream>>>(out, g_ready, (int) n_embd);
+    } else {
+        bf16_gemv_fp32_mmvf(x_f32, gate_inp_bf16, g, n_embd, 1, stream);
+        sigmoid_scale_rows_kernel<<<dim3(g_embd, 1u), THREADS, 0, (cudaStream_t) stream>>>(out, g, (int) n_embd);
+    }
 
     if (stream == nullptr) {
         const cudaError_t e = cudaDeviceSynchronize();

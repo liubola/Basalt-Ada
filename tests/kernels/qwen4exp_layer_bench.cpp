@@ -176,7 +176,7 @@ int main(int argc, char** argv) {
             for (int e = 0; e < E; ++e) res[(size_t) e] = e;
             CK(cudaMemcpy(dres, res.data(), res.size() * 4, cudaMemcpyHostToDevice));
             CK(cudaMemset(dctr, 0, 4));
-            ResidentPlanArgs pa;
+            K::ResidentPlanArgs pa;
             pa.res = dres; pa.n_expert = E; pa.cache_base = dblobs; pa.blob = (long long) blob;
             pa.plan = (int32_t*) dplan; pa.capx = capx;
             const int32_t* f_start = (const int32_t*) dplan + 4;
@@ -185,15 +185,15 @@ int main(int argc, char** argv) {
             const unsigned long long* f_ptr =
                 (const unsigned long long*) ((const int32_t*) dplan + (((4 + (capx + 1) + 2 * capx) + 1) & ~1ll));
             const auto chain = [&] {
-                native_router_gemv(dx, H, dw, dlog, E, nullptr, nullptr, dtk, dtw, xh, rows, H, E, KU, true,
-                                   &pa, dctr, st);
+                K::native_router_gemv(dx, H, dw, dlog, E, nullptr, nullptr, dtk, dtw, xh, rows, H, E, KU, true,
+                                      &pa, dctr, st);
                 const moe::TilePlan tp{f_ptr, f_start, (const int32_t*) dplan, f_dst, f_tok, rows * KU};
                 moe::gate_up_tile(ex, tp, dx, rows, xh, th, st);
                 moe::down_tile(ex, tp, th, ty, st);
             };
             const auto router_alone = [&] {
-                native_router_gemv(dx, H, dw, dlog, E, nullptr, nullptr, dtk, dtw, xh, rows, H, E, KU, true,
-                                   &pa, dctr, st);
+                K::native_router_gemv(dx, H, dw, dlog, E, nullptr, nullptr, dtk, dtw, xh, rows, H, E, KU, true,
+                                      &pa, dctr, st);
             };
             chain();
             CK(cudaStreamSynchronize(st));

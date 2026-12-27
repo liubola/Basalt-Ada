@@ -117,6 +117,8 @@ struct MoEBuffers {
     float* dense_up = nullptr;    ///< n_ff
     uint8_t* dense_q8_1 = nullptr;///< native_q8_1_bytes(n_embd): its activation, block_q8_1
     unsigned* route_ctr = nullptr;///< the fused router's counter (one word, zeroed by the session, the kernel leaves it zero)
+    float* sh_g1 = nullptr;       ///< one float: the fused router's extra row (ffn_gate_inp_shexp @ x) lands here
+    int route_k = 0;              ///< the k the buffers were built for (moe_shared reads it, not a flag a kernel writes)
 };
 
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k);
