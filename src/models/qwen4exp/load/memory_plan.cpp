@@ -564,8 +564,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // --spec back to this window (sessions.cpp) and never widens past it, so no run outgrows the sized page tables
     // the engine declines --idx-pool-fp8 when the elastic KV is on (sessions.cpp): plan the same decline, so the
     // floor is sized in the dtype the run really uses
+    // --idx-pool-fp8 is a CLI-run flag (the engine declines it under --serve); a plan of a serve run is fp32-sized
     const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o),
-                                 raw_o.idx_pool_fp8);
+                                 raw_o.idx_pool_fp8 && !raw_o.serve);
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
