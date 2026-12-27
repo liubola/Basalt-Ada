@@ -202,9 +202,17 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
             if (r.tokens[j + 1] != solo_draft_[j]) { match = false; break; }
         if (match) {
             sp.n_drawn = r.n_tokens - 1;
-            sp.drafts = dflash2.solo_ids_dev();
-            sp.q_ids = dflash2.solo_q_ids_dev();
-            sp.q_p = dflash2.solo_q_p_dev();
+            if (basalt::platform::StayAwake::supported() && basalt::core::exp_flag("df_solo_batch_draw", 1) != 0) {
+                // the draft runs through draft_batch's captured graph: its bank is the slot's, and its drafts land
+                // in the launch bank's first block (the same memory the sampler reads the drawn rows from)
+                sp.drafts = dflash2.slot_ids_dev();
+                sp.q_ids = dflash2.slot_q_ids_dev(owner);
+                sp.q_p = dflash2.slot_q_p_dev(owner);
+            } else {
+                sp.drafts = dflash2.solo_ids_dev();
+                sp.q_ids = dflash2.solo_q_ids_dev();
+                sp.q_p = dflash2.solo_q_p_dev();
+            }
             sp.q_n = dflash2.config().top_k;
         }
     }
@@ -413,8 +421,20 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    // A sampled solo window verifies against the solo proposal bank, which only draft() writes.
-    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) return {Status::Error, e};
+    // A sampled solo window verifies against the proposal bank the verifier wrote, like a batch window does, and its
+    // block runs through draft_batch's captured graphs. Only the legacy slot path (draft, --exp df_solo_batch_draw=0
+    // or a platform without the batch graph) writes the dedicated solo bank. Restrict the default to native WDDM
+    // (StayAwake::supported() is false on Linux and WSL2).
+    static const bool batch_draw = basalt::core::exp_flag("df_solo_batch_draw", 1) != 0;
+    const bool use_batch_graph = basalt::platform::StayAwake::supported() && (!draw_ptr || batch_draw);
+    uint64_t batch_gen = 0;
+    if (use_batch_graph) {
+        if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
+            return {Status::Error, e};
+        batch_gen = dflash2.launch_gen();
+    } else if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) {
+        return {Status::Error, e};
+    }
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
@@ -428,7 +448,10 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
-    if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
+    const bool took = use_batch_graph
+                          ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
+                          : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
+    if (!took) {
         clear_solo_proposal();
         return {Status::Error, e};
     }

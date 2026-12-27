@@ -213,6 +213,9 @@ public:
     const float* slot_q_p_dev(int sess, int out_bank = 0) const {
         return q_p_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
     }
+    const int32_t* slot_ids_dev(int out_bank = 0) const {
+        return ids_bank_[mapped_shared_ ? (out_bank & 1) : 0];
+    }
     const int32_t* solo_ids_dev() const { return solo_ids_; }
     const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots, 0); }
     const float* solo_q_p_dev() const { return slot_q_p_dev(kBatchSlots, 0); }
