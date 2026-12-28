@@ -9,6 +9,9 @@
 
 #include "basalt/core/diag_names.hpp"
 #include "basalt/core/trace.hpp"
+#include "basalt/platform/compiler.hpp"
+
+#include <atomic>
 #include "basalt/core/window_clock.hpp"
 #include "basalt/log_text.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -754,6 +757,148 @@ void Runtime::log_grammar_counts(const basalt::program::grammar::Guard& g, int64
                       (long long) g.windows(), (long long) resamples,
                       (long long) g.drafts_pruned(), (long long) g.drafts_proposed(), g.ms(),
                       g.windows() > 0 ? g.ms() * 1000.0 / (double) g.windows() : 0.0);
+}
+
+// ---- --exp while_decode=B (K0): a bare greedy lone slot's one-row windows inside one parent-graph launch.  The
+// windows are the verifier's solo graphs; the device's staging kernel and accept_and_step replace the per-window
+// host loop (the staging, the launch, the rings' wait and the stamp spin), and the picks arrive on a mapped ring
+// the rounds thread busy-polls.  Every request shape that needs host work per window (a drafter, penalties,
+// logprobs, a grammar, sampling) keeps the ordinary round, unchanged.
+bool Runtime::slot_while_eligible(int b) {
+    if (basalt::core::exp_flag("while_decode", 0) < 2) return false;
+    const BSlot& sl = bs[(size_t) b];
+    if (sl.pen_n > 0 || sl.lp_top >= 0 || !sl.bias.empty()) return false;
+    if (sl.guard != nullptr && sl.guard->on()) return false;
+    if (sl.script_guard.on) return false;
+    if (sl.n_dr > 0 || sl.stop) return false;
+    const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    if (!(sp.greedy || sp.temperature <= 0.0f) || sp.think_temperature >= 0.0f) return false;
+    return slot_session(b).while_decode_supported();
+}
+
+int Runtime::slot_while_chunk(int b) {
+    BSlot& sl = bs[(size_t) b];
+    basalt::model::ModelSession& s = slot_session(b);
+    const int B = (int) basalt::core::exp_flag("while_decode", 0);
+    const int64_t ctx = slot_context(b);
+    const int limit = s.window_limit(sl.p);
+    const int cap = (int) std::min<int64_t>({(int64_t) B, sl.max_new - sl.produced, ctx - sl.p,
+                                             limit > 0 ? (int64_t) limit : (int64_t) B});
+    if (cap < 2) return 0;   // the ordinary round takes the reply's tail
+    basalt::model::ModelSession::WhileMapped mapped{};
+    const basalt::model::Result rs = s.while_decode_start(cap, sl.p, sl.x, (int) (sl.max_new - sl.produced),
+                                                          o.eos_ids.data(), (int) o.eos_ids.size(), &mapped);
+    if (!rs.ok()) {
+        if (rs.status == basalt::model::Status::Refused) {
+            static std::string once;
+            if (once != rs.message) { once = rs.message; basalt::log::info("basalt serve", "while_decode: the chunk is refused: %s", rs.message.c_str()); }
+            return 0;   // the ordinary round takes the chunk
+        }
+        std::printf("ERR %s\n", rs.message.c_str());
+        return -1;
+    }
+    const Clock::time_point chunk0 = Clock::now();
+    Clock::time_point last_progress = chunk0, last_flush = chunk0, last_arrival = chunk0;
+    const char* fin = nullptr;
+    int emitted = 0;
+    int32_t pick = 0;
+    int32_t pick_prev = sl.x;
+    Clock::time_point arrived = chunk0;
+    for (;;) {
+        const uint64_t done = *mapped.done_seq;   // acquire; the ring's picks below are read after it
+        while (emitted < (int) done && emitted < cap) {
+            pick = mapped.ring[(size_t) (emitted & 255)];
+            arrived = Clock::now();
+            const int32_t fed = emitted == 0 ? sl.x : pick_prev;
+            // the kept row's commit: the engine's tick sets the fed token (the PLE predecessors advance by it)
+            // and runs what an ordinary one-row window's decode_kept reaches (the window wrote its own commit)
+            const Clock::time_point kept0 = Clock::now();
+            if (const basalt::model::Result r = s.while_decode_commit(fed); !r.ok()) {
+                std::printf("ERR %s\n", r.message.c_str());
+                return -1;
+            }
+            gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
+            // the slot's state, as slot_window_accept's one-row emit loop takes it
+            sl.ids.push_back(fed);
+            ++sl.produced;
+            ++sl.p;
+            sl.x = pick;
+            if (sl.sfx) sl.sfx->append(pick);
+            ++sl.windows;
+            ++sl.solo_windows;
+            sl.n_dr = 0;
+            const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) pick) != o.eos_ids.end();
+            fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
+            basalt::protocol::emit_text("BT " + std::to_string(b) + " " + std::to_string(pick) + "\n");
+            if (auto& first = sl.first_token_timing; first && !first->emitted) {
+                if (chunk0 >= first->last) first->mark(FirstTokenTiming::Other, chunk0);
+                first->first_token(arrived);
+            }
+            if (auto& timing = sl.decode_timing) timing->rows += 1;
+            // the gap warning's record, from the ring's arrival: the ordinary window_ms is the trace's window span,
+            // here the span between arrivals (the loop is device-driven)
+            const Clock::time_point now = Clock::now();
+            const double win_ms = std::chrono::duration<double, std::milli>(arrived - (emitted == 0 ? chunk0 : last_arrival)).count();
+            WindowRecord rec;
+            rec.slot = b;
+            rec.site = "batch_window";
+            rec.emitted = arrived;
+            rec.emit_ms = gap_emit_ms - sl.emit0;
+            rec.gap_ms = sl.gap_armed ? std::chrono::duration<double, std::milli>(now - sl.last_emit).count() : -1;
+            rec.window_ms = win_ms;
+            rec.round_ms = std::max(0.0, gap_work_ms - sl.work0 - win_ms);
+            rec.kv_ms = 0;
+            rec.idle_ms = gap_idle_ms - sl.idle0;
+            rec.command_ms = std::max(0.0, (gap_between_ms - sl.between0) - rec.idle_ms);
+            rec.excluded = s.window_cold();
+            if (gaps.on_window(rec)) basalt::core::trace::mark(basalt::core::trace::Site::gap_over_bar, (int64_t) rec.gap_ms);
+            trace_on_gap(rec);
+            sl.last_emit = now;
+            sl.idle0 = gap_idle_ms;
+            sl.between0 = gap_between_ms;
+            sl.work0 = gap_work_ms;
+            sl.emit0 = gap_emit_ms;
+            sl.gap_armed = true;
+            decode_tokens += 1;
+            stats_window(b, 0, 0, 1);
+            // the policy's lesson, as a no-draft window's observe_window takes it
+            if (fin == nullptr) {
+                const double ms = s.window_cold() ? 0.0 : win_ms - s.window_capture_ms();
+                bpolicy->observe_window(nullptr, 1, 0, ms);
+            }
+            pick_prev = pick;
+            last_arrival = arrived;
+            ++emitted;
+        }
+        if (emitted >= cap || fin != nullptr) break;
+        if (sl.stop || halted()) {
+            *mapped.abort = 1;   // the device leaves the loop within one iteration; its pick still lands
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        const Clock::time_point now = Clock::now();
+        if (now - last_progress > std::chrono::milliseconds(2)) {
+            last_progress = now;
+            s.while_decode_flush();
+        }
+        if (now - last_flush > std::chrono::seconds(20)) {
+            // the stall watchdog's shape (serve_poll): raise abort, release the waits, end the round
+            std::printf("ERR %s\n", s.while_decode_stall().c_str());
+            return -1;
+        }
+        basalt::platform::cpu_relax();
+    }
+    int64_t pos_end = -1;
+    if (const basalt::model::Result rf = s.while_decode_finish(&pos_end); !rf.ok()) {
+        std::printf("ERR %s\n", rf.message.c_str());
+        return -1;
+    }
+    const double chunk_ms = std::chrono::duration<double, std::milli>(Clock::now() - chunk0).count();
+    decode_busy_s += chunk_ms / 1000.0;
+    gap_work_ms += chunk_ms;
+    basalt::core::progress_beat();
+    if (fin != nullptr) end_slot(b, fin);
+    std::fflush(stdout);
+    return 1;
 }
 
 }  // namespace basalt::program::serve

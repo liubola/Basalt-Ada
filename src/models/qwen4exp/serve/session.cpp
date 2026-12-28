@@ -315,7 +315,8 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
 // --exp while_decode: the K0 device-driven one-row windows.  The path runs the resident solo graphs with no
 // drafter: a drafter's per-window commits and taps hooks are host work the device loop cannot carry.
 bool Session::while_decode_supported() const {
-    if (e_.df_on || e_.dm_on || e_.mtp_on || e_.turns || !e_.solo() || e_.tp.active) return false;
+    // (a lone slot's windows run the verifier's solo graphs whether or not the start has slots: e_.solo() is not required)
+    if (e_.df_on || e_.dm_on || e_.mtp_on || e_.turns || e_.tp.active) return false;
     if (e_.o.spec >= 2) return false;   // the drafter is loaded: the ordinary path
     return e_.ver.while_supported();
 }

@@ -160,16 +160,26 @@ void SessionRequest::note_grammar_draft(bool pruned, bool added) {
 // as they arrive.  Everything that needs host work per window (a drafter's commits, penalties, logprobs, a
 // grammar, sampling) keeps the ordinary window, unchanged.
 bool SessionRequest::while_decode_eligible() const {
-    if (basalt::core::exp_flag("while_decode", 0) < 2) return false;
-    if (ppl != nullptr || hist_n > 0 || req_logprobs >= 0) return false;
-    if (gguard != nullptr && gguard->on()) return false;
-    if (script_guard.on) return false;
-    if (req_bias_present && !req_bias.empty()) return false;
-    if (req_sp.think_temperature >= 0.0f) return false;   // a phased request samples: the ordinary path
-    if (!(req_sp.greedy || req_temperature <= 0.0f)) return false;
-    if (runtime_.o.batch != 1 || in_slot || slot_b >= 0) return false;
-    if (max_new - produced_n < 2) return false;   // the last pick runs the ordinary window (max_new < 2: never)
-    return rt_.session().while_decode_supported();
+    const auto note = [this](const char* why) {
+        static std::string once;
+        if (once == why) return false;
+        once = why;
+        basalt::log::info("basalt serve", "while_decode: a reply takes the ordinary path: %s", why);
+        return false;
+    };
+    if (basalt::core::exp_flag("while_decode", 0) < 2) return note("the while_decode flag is off");
+    if (ppl != nullptr) return note("a quality gate");
+    if (hist_n > 0) return note("penalties");
+    if (req_logprobs >= 0) return note("logprobs");
+    if (gguard != nullptr && gguard->on()) return note("a grammar");
+    if (script_guard.on) return note("a script filter");
+    if (req_bias_present && !req_bias.empty()) return note("a logit bias");
+    if (req_sp.think_temperature >= 0.0f) return note("a think phase");
+    if (!(req_sp.greedy || req_temperature <= 0.0f)) return note("sampling");
+    if (runtime_.o.batch != 1 || in_slot) return note("slots mode");   // a plain solo GEN is slot 0
+    if (max_new - produced_n < 2) return note("max_new < 2");   // the last pick runs the ordinary window
+    if (!rt_.session().while_decode_supported()) return note("the engine's while path is off");
+    return true;
 }
 
 Request::WhileChunk SessionRequest::while_decode_chunk(const std::vector<int64_t>& eos_ids,
@@ -187,7 +197,14 @@ Request::WhileChunk SessionRequest::while_decode_chunk(const std::vector<int64_t
     basalt::model::ModelSession::WhileMapped mapped{};
     const basalt::model::Result rs = rt_.session().while_decode_start(cap, p, x, (int) remaining, eos_ids.data(),
                                                                       (int) eos_ids.size(), &mapped);
-    if (rs.status == basalt::model::Status::Refused) return wc;   // the ordinary window takes the chunk
+    if (rs.status == basalt::model::Status::Refused) {
+        static std::string once_refused;
+        if (once_refused != rs.message) {
+            once_refused = rs.message;
+            basalt::log::info("basalt serve", "while_decode: the chunk is refused: %s", rs.message.c_str());
+        }
+        return wc;   // the ordinary window takes the chunk
+    }
     if (!rs.ok()) { wc.fatal = true; error_ = rs.message; return wc; }
     wc.ran = true;
     // the picks arrive on the mapped ring; this thread busy-polls it (no sleep: an emit can lag a timer's

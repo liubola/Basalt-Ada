@@ -311,6 +311,7 @@ Result Engine::solo_while_start(const Session& slot, int windows, int64_t pos, i
                                 basalt::model::ModelSession::WhileMapped* mapped) {
     std::string e;
     const int b = slot.slot();
+    if (!solo_enter(b, pos)) return {Status::Refused, "qwen4exp: the slot's solo windows could not start"};
     if (!df_rings(b, e)) return {Status::Refused, e};   // (no drafter on this path; the check is free)
     if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Refused, e};
     if (!ver.refresh_ar(e)) return {Status::Error, e};
@@ -329,7 +330,6 @@ Result Engine::solo_while_start(const Session& slot, int windows, int64_t pos, i
     solo_early_ = false;
     solo_early_err_.clear();
     tp_recover(false);
-    if (!bslot_ss.empty()) return {Status::Refused, "qwen4exp: while decode runs without slots"};
     const bool rounded = std::exchange(round_ran_, false);
     if (!rounded && !round_begin(1, e)) return {Status::Error, e};
     basalt::core::Verifier::WhileMapped vm;

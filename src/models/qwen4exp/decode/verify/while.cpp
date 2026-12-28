@@ -36,8 +36,6 @@ bool Verifier::while_supported() const {
     // the while body runs the full-model solo window: a split's stages, a TP peer and the batch recorder do not
     if (g_ == nullptr || ss_ == nullptr || h_ctrl_ == nullptr) return false;
     if (lb_ != 0 || le_ < g_->n_layers || next_ != nullptr || tp_peer_ != nullptr || tp_sync_ != nullptr) return false;
-    if (!basalt::kernels::loop_adapter().loaded() || basalt::kernels::loop_adapter().n_steps() != g_->n_layers)
-        return false;
     return true;
 }
 
@@ -52,6 +50,22 @@ bool Verifier::capture_while(std::string& err) {
     }
     const OnDevice on_device(device_);
     if (!capture(1, err)) return false;   // the plain solo graph first: it settles PDL and refreshes the session's state
+    // the body's PLE rows gather on the device from the control block's staging (the host's rows would be one
+    // window stale behind the device loop); restored after the capture: the ordinary graph keeps its own rows
+    const bool ple_forced = ple_dev_ == nullptr && ss_ != nullptr && ss_->ple.ready() && ple_stage();
+    if (ple_forced) {
+        std::string why;
+        ple_dev_ = basalt::kernels::ple_dev_get(*ss_->ple.table, ss_->ple.consts, why);
+        if (ple_dev_ == nullptr) {
+            err = "verify: while: the PLE table cannot gather on the device (" + why + ")";
+            return false;
+        }
+    }
+    struct RestorePle {
+        const basalt::kernels::PleDev*& slot;
+        bool on;
+        ~RestorePle() { if (on) slot = nullptr; }
+    } restore_ple{ple_dev_, ple_forced};
     WhileCtrl* const c = m_ctrl_;
     int32_t* const m_pick = m_out_;
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
@@ -79,11 +93,16 @@ bool Verifier::capture_while(std::string& err) {
             basalt::kernels::while_stage_launch(c, m_tok_, m_step_, m_pos_, m_pprev_, m_seq_, m_flag_, m_flagA_,
                                                 m_flagB_, max_t_, g.n_head, g.n_head_kv, g.idx_q_heads,
                                                 (int32_t) s.idx_block,
-                                                (int32_t) (s.idx_top_k + s.idx_block - 1), cs_);
+                                                (int32_t) (s.idx_top_k + s.idx_block - 1), m_commit_,
+                                                (int32_t) n_gdn_virt_, cs_);
             ok = record_window(1, cs_, rerr);
             // the window's last node echoes the host's epoch into the mapped stamp, as capture() does
             if (ok && basalt::core::exp_flag("early_launch", 1) != 0)
                 basalt::kernels::win_stamp(m_win_ + 1, m_win_, cs_);
+            // the window's commit, as the ordinary window's own graph launches right behind it (one-row bucket 0):
+            // the window wrote its rows, the commit replays the GDN layers the mid chain did not write in place
+            // and appends the indexer and PLE history, before the next window of the body runs
+            if (ok) ok = record_commit_nodes(cs_, 0, rerr);
             basalt::kernels::while_accept_launch(c, m_pick, h, cs_);
             if (cudaStreamEndCapture(cs_, nullptr) != cudaSuccess) {
                 (void) cudaGetLastError();
@@ -119,8 +138,8 @@ bool Verifier::capture_while(std::string& err) {
         }
         while_gen_ = win_gen_;
     }
-    basalt::log::info("basalt verify", "captured the while parent graph (1-row windows, bound %d per launch)",
-                 while_windows_ > 0 ? while_windows_ : 0);
+    basalt::log::info("basalt verify", "captured the while parent graph (1-row windows, %d bound, PLE %s)",
+                 while_windows_ > 0 ? while_windows_ : 0, ple_forced || (ple_dev_ != nullptr) ? "device" : "off");
     return true;
 }
 
@@ -133,6 +152,7 @@ bool Verifier::while_begin(int windows, int64_t pos, int32_t tok, int remaining,
         return false;   // the caller takes the ordinary path (a refusal, not an engine error)
     }
     if (windows < 1 || windows > 1024 || remaining < 1) { err = "verify: while: the chunk is out of range"; return false; }
+    if (n_gdn_virt_ < 1 || n_gdn_virt_ > 64) { err = "verify: while: the GDN layer table is out of range"; return false; }
     WhileCtrl* const c = h_ctrl_;
     c->pos = pos;
     c->kv_len = pos + 1;
@@ -148,9 +168,16 @@ bool Verifier::while_begin(int windows, int64_t pos, int32_t tok, int remaining,
     c->rope_off = solo_rope_off_;
     c->prev0 = ss_->ple_prev[0];
     c->prev1 = ss_->ple_prev[1];
+    for (int64_t gi = 0; gi < n_gdn_virt_; ++gi)
+        c->in_place[gi] = gi < (int64_t) in_place_[ar_off_ ? 1 : 0].size() ? in_place_[ar_off_ ? 1 : 0][(size_t) gi] : 0;
+    c->pad0 = 0;
     while_windows_ = windows;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!capture_while(err)) return false;
+    // the last ordinary window's deferred commit goes out ahead of the chunk (its commit graph on cm_), and the
+    // parent follows it on cs_: the ordinary next window's own order_after_commit, before the chunk's first window
+    if (!commit_flush(err)) return false;
+    order_after_commit(false);
     // the host-side window state the commit bookkeeping and the error paths read, as run_begin leaves it for
     // a one-row window (the mapped staging itself is the device staging kernel's job)
     last_batch_ = false;

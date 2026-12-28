@@ -135,12 +135,10 @@ void Verifier::order_after_commit(bool solo) {
     if (commit_pending_) cudaStreamWaitEvent(cs_, commit_done_, 0);
 }
 
-// The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
-// blocks that claim them one at a time (the next window's finisher claims what is left).
-bool Verifier::capture_commit_bucket(int b, std::string& err) {
-    cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0][b];
-    bool& stale_c = stale_commit_[lazy_on() ? 1 : 0][b];
-    if (exec_c != nullptr && !stale_c) return true;
+// The commit's nodes on `cm`: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
+// blocks that claim them one at a time (the next window's finisher claims what is left).  Recorded inside the
+// caller's capture: the commit's own graph on cm_ (capture_commit_bucket) or a while parent body on cs_.
+bool Verifier::record_commit_nodes(cudaStream_t cm, int b, std::string& err) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -148,16 +146,12 @@ bool Verifier::capture_commit_bucket(int b, std::string& err) {
     const int64_t ID = g.idx_key_dim, MT = max_t_;
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * ple_hc_dim();
-    if (cudaStreamBeginCapture(cm_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin commit capture failed";
-        return false;
-    }
     bool ok = true;
     try {
-        if (prof_on_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 3), cm_);
+        if (prof_on_ && cm == cm_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 3), cm);
         const int64_t nG = n_gdn_virt_;
-        copy_i32_from_mapped(commit_, m_commit_, 2 + MT + nG, cm_);
-        gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT + nG, m_pend_, cm_);
+        copy_i32_from_mapped(commit_, m_commit_, 2 + MT + nG, cm);
+        gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT + nG, m_pend_, cm);
         const auto& la = basalt::kernels::loop_adapter();
         int64_t qsa_index = 0;
         if (!la.loaded()) {
@@ -185,16 +179,29 @@ bool Verifier::capture_commit_bucket(int b, std::string& err) {
                 q.tail = st.idx_tail; q.dead = st.idx_dead; q.pooled = st.idx_pooled; q.block_pos = st.idx_block_pos;
                 q.max_cells = (int) st.max_cells; q.pooled_stride = (int) st.idx_pooled_stride;
             }
-            if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm_);
-            if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm_);
-            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, ar_on() ? kCommitBlocksResident : kCommitBlocks,
+            if (ok) native_qsa_indexer_commit_layers(qa, s, rope_scaling(), cm);
+            if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cm);
+            if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm, ar_on() ? kCommitBlocksResident : kCommitBlocks,
                                           b == 0 ? 8 : (b == 1 ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT));
         }
-        if (prof_on_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 4), cm_);
+        if (prof_on_ && cm == cm_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 4), cm);
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
     }
+    return ok;
+}
+
+// The commit on its own stream.
+bool Verifier::capture_commit_bucket(int b, std::string& err) {
+    cudaGraphExec_t& exec_c = commit_exec_[lazy_on() ? 1 : 0][b];
+    bool& stale_c = stale_commit_[lazy_on() ? 1 : 0][b];
+    if (exec_c != nullptr && !stale_c) return true;
+    if (cudaStreamBeginCapture(cm_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify: begin commit capture failed";
+        return false;
+    }
+    const bool ok = record_commit_nodes(cm_, b, err);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cm_, &graph);
     if (!ok) {

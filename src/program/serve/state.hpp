@@ -661,6 +661,12 @@ public:
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
+    /// --exp while_decode=B (K0): whether this lone slot's reply takes the device-driven chunk (a bare greedy
+    /// request: no penalties, logprobs, grammar, script filter, logit bias, drafts or sampling).
+    bool slot_while_eligible(int b);
+    /// Runs up to the flag's B one-row windows of lone slot `b` in one parent-graph launch, replaying the slot's
+    /// per-window bookkeeping as each pick arrives.  0: the ordinary round takes it, 1: ran, -1: failed (ERR is out).
+    int slot_while_chunk(int b);
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
     /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
     void slot_window_emit(int b, SlotWin& w);

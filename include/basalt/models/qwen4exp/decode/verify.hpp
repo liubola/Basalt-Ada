@@ -381,6 +381,9 @@ public:
     /// Captures (or refreshes) the parent graph for the bound session: the plain solo graph first, then the
     /// WHILE conditional whose body is the window, inlined.
     bool capture_while(std::string& err);
+    /// The commit's nodes on `cm` (the one-row bucket's work), recorded inside a caller's capture: the while body
+    /// carries the per-window commit between its window and accept_and_step.
+    bool record_commit_nodes(cudaStream_t cm, int b, std::string& err);
     /// The residency variant before a while chunk: the parent takes the graphs the plain solo window would run.
     bool refresh_ar(std::string& err);
     /// The mapped ring the request's poll reads while the parent graph runs.

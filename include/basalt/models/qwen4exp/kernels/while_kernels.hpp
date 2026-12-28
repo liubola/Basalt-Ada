@@ -34,6 +34,7 @@ struct WhileCtrl {
     int32_t prev0;         ///< the PLE gather's two predecessors, advanced per window by accept_and_step
     int32_t prev1;
     int32_t ring[256];
+    int32_t in_place[64];  ///< the one-row window's GDN layers written in place (the commit's staging words)
 };
 static_assert(offsetof(WhileCtrl, done_seq) % 8 == 0, "the done_seq word is read with a 64-bit release store");
 
@@ -41,7 +42,7 @@ static_assert(offsetof(WhileCtrl, done_seq) % 8 == 0, "the done_seq word is read
 void while_stage_launch(WhileCtrl* ctrl, int32_t* m_tok, int32_t* m_step, int32_t* m_pos, int32_t* m_pprev,
                         uint32_t* m_seq, uint32_t* m_flag, uint32_t* m_flagA, uint32_t* m_flagB,
                         int64_t max_t, int64_t n_head, int64_t n_head_kv, int64_t idx_q_heads,
-                        int32_t idx_block, int32_t width_cap, void* stream);
+                        int32_t idx_block, int32_t width_cap, int32_t* m_commit, int32_t n_gdn, void* stream);
 
 /// Body tail: the pick, the advance, the ring, the stop check and the WHILE condition.  One warp.
 void while_accept_launch(WhileCtrl* ctrl, int32_t* m_pick, cudaGraphConditionalHandle handle, void* stream);

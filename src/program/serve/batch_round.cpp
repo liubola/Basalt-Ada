@@ -552,6 +552,11 @@ bool Runtime::batch_round() {
             emit_err("%s", r.message.c_str());
             return false;
         }
+        // --exp while_decode=B: a bare greedy lone slot runs its one-row windows in one parent-graph launch (K0);
+        // the round replays the picks' bookkeeping as each arrives.  Anything else takes the ordinary window below.
+        if (lone_round && bs[(size_t) act[0]].pend.empty() && slot_while_eligible(act[0])) {
+            if (const int ran = slot_while_chunk(act[0]); ran != 0) return ran > 0;
+        }
         for (const int b : act) {
             SlotWin w;   // each slot's own record: a window's marks (its emit, its reading) are not the next slot's
             w.round0 = Clock::now();
@@ -696,6 +701,11 @@ bool Runtime::batch_round() {
             if (wins[i].reading) return true;
         return false;
     };
+    // --exp while_decode=B: a bare greedy lone slot runs its one-row windows in one parent-graph launch (K0);
+    // the chunk replays the picks' bookkeeping as each arrives.  Anything else takes the group loop below.
+    if (n_act == 1 && !any_reading && bs[(size_t) act[0]].pend.empty() && slot_while_eligible(act[0])) {
+        if (const int ran = slot_while_chunk(act[0]); ran != 0) return ran > 0;
+    }
     for (const std::vector<size_t>& group : groups) {
         const Clock::time_point t0 = Clock::now();
         stats_lookups_begin();
