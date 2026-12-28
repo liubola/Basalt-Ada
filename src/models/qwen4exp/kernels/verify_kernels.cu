@@ -292,6 +292,26 @@ static void commit_layers_dyn_impl(const GdnCommitLayers& a, CommitCtl* ctl, int
         a, conv_blocks, ctl);
 }
 
+__global__ void gdn_conv_commit_solo_kernel(float* __restrict__ state, const float* __restrict__ qkv, int C,
+                                            size_t conv_off, size_t state_stride, size_t qkv_stride) {
+    const int l = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float* hist = state + (size_t) l * state_stride + conv_off + (size_t) c * 3;
+    const float h0 = hist[1], h1 = hist[2];
+    hist[0] = h0;
+    hist[1] = h1;
+    hist[2] = qkv[(size_t) l * qkv_stride + c];
+}
+
+void gdn_conv_commit_solo(float* state, const float* qkv, int n_layers, int C, size_t conv_off, size_t state_stride,
+                          size_t qkv_stride, void* stream) {
+    if (n_layers <= 0 || C <= 0) return;
+    gdn_conv_commit_solo_kernel<<<dim3((unsigned) ((C + 127) / 128), (unsigned) n_layers), 128, 0,
+                                  (cudaStream_t) stream>>>(state, qkv, C, conv_off, state_stride, qkv_stride);
+    check("gdn_conv_commit_solo");
+}
+
 void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);

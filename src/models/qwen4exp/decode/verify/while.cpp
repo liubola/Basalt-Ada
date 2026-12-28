@@ -32,6 +32,15 @@ namespace basalt::core {
 using namespace verify_detail;
 using basalt::kernels::WhileCtrl;
 
+bool Verifier::solo_inplace() const {
+#if BASALT_CUDA_CC < 90
+    return inplace_commit_ && gdn_in_place_ && !batch_rec_ && lb_ == 0 && g_ != nullptr && next_ == nullptr &&
+           le_ >= g_->n_layers && tp_peer_ == nullptr && tp_sync_ == nullptr && !prof_on_;
+#else
+    return false;
+#endif
+}
+
 bool Verifier::while_supported() const {
     // the while body runs the full-model solo window: a split's stages, a TP peer and the batch recorder do not
     if (g_ == nullptr || ss_ == nullptr || h_ctrl_ == nullptr) return false;
@@ -101,8 +110,9 @@ bool Verifier::capture_while(std::string& err) {
                 basalt::kernels::win_stamp(m_win_ + 1, m_win_, cs_);
             // the window's commit, as the ordinary window's own graph launches right behind it (one-row bucket 0):
             // the window wrote its rows, the commit replays the GDN layers the mid chain did not write in place
-            // and appends the indexer and PLE history, before the next window of the body runs
-            if (ok) ok = record_commit_nodes(cs_, 0, rerr);
+            // and appends the indexer and PLE history, before the next window of the body runs.  With the in-place
+            // commit (--exp inplace_commit) the window itself wrote the state and the conv history: nothing to add.
+            if (ok && !solo_inplace()) ok = record_commit_nodes(cs_, 0, rerr);
             basalt::kernels::while_accept_launch(c, m_pick, h, cs_);
             if (cudaStreamEndCapture(cs_, nullptr) != cudaSuccess) {
                 (void) cudaGetLastError();

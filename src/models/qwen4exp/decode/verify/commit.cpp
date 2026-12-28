@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/log.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"

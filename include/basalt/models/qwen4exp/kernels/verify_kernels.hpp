@@ -196,6 +196,12 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 /// post-sampling launch drops it there, and the host spins on *done instead of a blocking stream sync.
 void win_stamp(int32_t* done, const int32_t* go, void* stream);
 
+/// --exp inplace_commit (sm_89): the one-row solo window's conv-history commit, every GDN layer in one launch:
+/// hist[c] = [hist[c][1], hist[c][2], qkv0[c]] (gdn_conv_commit_n's n = 1 words), state_stride and qkv_stride per
+/// layer, conv_off = the history's offset inside a layer's state slice.
+void gdn_conv_commit_solo(float* state, const float* qkv, int n_layers, int C, size_t conv_off, size_t state_stride,
+                          size_t qkv_stride, void* stream);
+
 /// Rows of the S2/S4/S8 embedding for T token ids read from DEVICE memory; out (T, n).  Bitwise `embedding_gather`.
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
                           int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,

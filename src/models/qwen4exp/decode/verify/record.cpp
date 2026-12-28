@@ -3,6 +3,7 @@
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
@@ -111,6 +112,16 @@ bool Verifier::WindowRecorder::run() {
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, v_.inj2_, (int64_t) T * HC, cs);
         if (!v_.batch_rec_ && v_.next_ != nullptr && v_.next_->m_flag_ != nullptr) signal_flag(v_.next_->m_flag_ + 12, 1, cs);
         return true;
+    }
+    // --exp inplace_commit (sm_89): the one-row solo window commits its conv history here (the mid chain's in_place
+    // block does it on sm_90): hist[c] = [h1, h2, qkv0], gdn_conv_commit_n's words, every GDN layer in one launch
+    if (T == 1 && v_.solo_inplace()) {
+        const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size +
+                                    (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1);
+        basalt::kernels::gdn_conv_commit_solo(
+            ss.gdn_state + (size_t) (0 - ss.gdn_ord0) * gdn_floats, v_.qkv_L_, (int) v_.n_gdn_virt_,
+            (int) g.ssm_conv_channels, (size_t) g.ssm_state_size * (size_t) g.ssm_v_heads * (size_t) g.ssm_state_size,
+            (size_t) gdn_floats, (size_t) v_.max_t_ * (size_t) g.ssm_conv_channels, cs);
     }
     // the layers are done, so are a solo window's taps: the drafter's commit of its rows may start beside the head
     // (df_taps_event; beside the layers it would slow their full-GPU kernels by as much as it saves)

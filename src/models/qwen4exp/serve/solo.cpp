@@ -95,6 +95,8 @@ bool Engine::solo_enter(int b, int64_t pos) {
 void Engine::warm_solo_graphs() {
     if (!solo_enter(0, 0)) return;
     std::string e;
+    // --exp while_decode: the first request's first chunk would otherwise capture the parent graph in its own time
+    if (basalt::core::exp_flag("while_decode", 0) >= 2) (void) ver.capture_while(e);
     solo_leave(e);
 }
 

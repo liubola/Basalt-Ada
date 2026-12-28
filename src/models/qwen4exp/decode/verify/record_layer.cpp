@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/log.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -208,7 +209,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         std::vector<uint8_t>& ip = v_.in_place_[v_.ar_off_ ? 1 : 0];
         const size_t gi = (size_t) gdn_idx[(size_t) step];
         if (ip.size() <= gi) ip.resize(gi + 1, 0);
-        ip[gi] = mid_ok && ma.in_place ? 1 : 0;
+        ip[gi] = (mid_ok && ma.in_place) || v_.solo_inplace() ? 1 : 0;
     }
     // the block drafter's tap of layer l - 1, what the drafter was trained on: layer l's block input (the hc read's mixed rows,
     // which the FP8 read writes itself), or the mean of the streams (the read has folded layer l - 1's last write into them)

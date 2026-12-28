@@ -377,6 +377,10 @@ public:
     // ahead of it and accept_and_step behind it.  See decode/verify/while.cpp and kernels/while_kernels.hpp.
     /// The engine facts the while path needs: the full-model solo graphs and the control block.
     bool while_supported() const;
+    /// --exp inplace_commit (sm_89): the solo one-row window writes its GDN state in place (the split recurrence's
+    /// single_in_place) and commits the conv history in-window, so commit_in_window() holds and the commit graph
+    /// is skipped (what the mid chain gives sm_90).
+    bool solo_inplace() const;
     /// The residency variant before a while chunk: the parent takes the graphs the plain solo window would run.
     /// Captures (or refreshes) the parent graph for the bound session: the plain solo graph first, then the
     /// WHILE conditional whose body is the window, inlined.
@@ -788,6 +792,7 @@ private:
     bool resident_read_ahead_on() const;   // a window reads the next half layer into L2 beside the one that runs
     int mid_max_t_ = 4;
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
+    bool inplace_commit_ = false;   ///< --exp inplace_commit: on sm_89 the solo one-row window commits its GDN state and conv in place (no commit graph)
     bool mid_rec_flags_ = false;   // --exp mid_rec_flags=1: the mid chain's rec heads wait on per-tile flags
     // Lazy GDN layers (lazy_on): the commit graph and the finisher take only the first GDN layer; the later ones are
     // committed inside the next solo window, on lz_s_ from the previous layer's FFN read (that layer's own items and,

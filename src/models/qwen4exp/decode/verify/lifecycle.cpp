@@ -582,6 +582,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         mid_max_t_ = sms < 160 || basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape
                          ? basalt::kernels::kMidChainMaxT : 4;
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
+        inplace_commit_ = basalt::core::exp_flag("inplace_commit", 0) != 0;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
         // the mid chain's kernels for this stage's GDN projection types, loaded here: outside any capture, and only those
         for (int64_t l = lb_; l < le_; ++l) {
