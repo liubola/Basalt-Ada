@@ -107,6 +107,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
         return false;
     }
+    if (T == 1) ++win_gen_;   // a while parent is keyed by this: a re-captured window rebuilds it
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     if (updated) return true;   // (a graph pointed at another session: no new capture to report)

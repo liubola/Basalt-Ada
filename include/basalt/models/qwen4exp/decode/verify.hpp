@@ -35,6 +35,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/models/qwen4exp/kernels/while_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/clock.hpp"
 
@@ -370,6 +371,40 @@ public:
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(uint16_t* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
 
+    // ---- --exp while_decode=B: the K0 device-driven one-row windows (the while() of a bare greedy solo reply).
+    // The parent graph is one WHILE conditional node whose body is the captured solo window (inlined: the body
+    // whitelist applies recursively to child graphs and the window carries event nodes) with a staging kernel
+    // ahead of it and accept_and_step behind it.  See decode/verify/while.cpp and kernels/while_kernels.hpp.
+    /// The engine facts the while path needs: the full-model solo graphs and the control block.
+    bool while_supported() const;
+    /// The residency variant before a while chunk: the parent takes the graphs the plain solo window would run.
+    /// Captures (or refreshes) the parent graph for the bound session: the plain solo graph first, then the
+    /// WHILE conditional whose body is the window, inlined.
+    bool capture_while(std::string& err);
+    /// The residency variant before a while chunk: the parent takes the graphs the plain solo window would run.
+    bool refresh_ar(std::string& err);
+    /// The mapped ring the request's poll reads while the parent graph runs.
+    struct WhileMapped {
+        const volatile unsigned long long* done_seq;
+        volatile int32_t* ring;
+        volatile uint32_t* abort;
+    };
+    /// Stages the control block, captures/refreshes the parent graph and launches it.  `remaining` = the reply's
+    /// picks still owed (the device's max_new); a false return with the reason in `err` means the ordinary window
+    /// takes this chunk: the caller must not treat it as an engine error.
+    bool while_begin(int windows, int64_t pos, int32_t tok, int remaining, const int64_t* stop_ids, int n_stop,
+                     WhileMapped* mapped, std::string& err);
+    /// One window's per-window commit bookkeeping: the fed token for the PLE predecessors, then commit(1, err, 2).
+    /// (The engine calls this once per chunk window, in order; commit_flush follows the last.)
+    bool while_commit_tick(int32_t fed, std::string& err);
+    /// Syncs the stream after the loop's end and runs the window's error checks.  The picks read back through the ring.
+    bool while_end(std::string& err);
+    /// The position the next window would consume (the control block's, after while_end).
+    int64_t while_pos() const;
+    /// The poll gave up: raise abort past the remaining iterations, then release the waits like a stalled window.
+    bool while_release(int timeout_ms, std::string& err);
+    void while_fed(int32_t tok) { last_tokens_[0] = tok; }   ///< the fed row the next commit tick advances by
+
     Verifier* next_stage() const { return next_; }
     /// run_slot_segs goes on into next_stage() after this stage's window (not the last stage).
     bool continues() const { return next_ != nullptr && le_ < g_->n_layers; }
@@ -602,7 +637,6 @@ private:
     bool ar_off_ = false;
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
     bool ar_on() const { return (all_resident_ && !ar_off_) || (g_ != nullptr && g_->dense()); }   // (a dense model has no experts to plan: its windows ring no layer)
-    bool refresh_ar(std::string& err);
     bool alone() const;   // every layer on this card, no other card with a part of them
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (zero-doorbell graph)
     bool device_plan_ = false;   // resident-only layers planned on the device
@@ -735,6 +769,15 @@ private:
     // by GDN index; in_place_run_: the variant the last window ran (-1: a wider window)
     std::vector<uint8_t> in_place_[2];
     int in_place_run_ = -1;
+    // --exp while_decode: the parent graph and the mapped control block. `win_gen_` counts the window graph's
+    // captures (a session's graphs are re-captured when it changes); `while_gen_` is the count the parent was
+    // built at, so a stale parent is rebuilt, never updated (a graph with a conditional cannot be a child or clone).
+    cudaGraphExec_t exec_while_ = nullptr;
+    basalt::kernels::WhileCtrl* h_ctrl_ = nullptr;
+    basalt::kernels::WhileCtrl* m_ctrl_ = nullptr;
+    int64_t win_gen_ = 0;
+    int64_t while_gen_ = -1;
+    int while_windows_ = 0;   ///< the parent graph's iteration bound of the run in flight
     /// h_commit_ for a commit of `n_keep` rows of the last window, the epoch advanced.
     void stage_commit(int n_keep);
     bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)

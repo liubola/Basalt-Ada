@@ -377,6 +377,30 @@ public:
     virtual Result decode_kept(ModelSession* const* sessions, const int* kept, int n);
     /// Takes the memory the session will hold (expert tiers), so the first request does not wait for it.
     virtual Result prepare();
+    // ---- --exp while_decode=B (K0): a bare greedy solo reply's device-driven windows.  The default: never.
+    /// The engine can run the while path for this request class (no drafter, solo windows, the resident graphs).
+    virtual bool while_decode_supported() const { return false; }
+    /// The mapped ring the request's poll reads while the parent graph runs.
+    struct WhileMapped {
+        const volatile unsigned long long* done_seq;
+        volatile int32_t* ring;
+        volatile unsigned int* abort;
+    };
+    /// Launches the parent graph for `windows` one-row windows starting at (`pos`, `tok`); `remaining` = the picks
+    /// still owed.  Refused: the ordinary window takes the chunk (not an engine error).
+    virtual Result while_decode_start(int windows, int64_t pos, int32_t tok, int remaining, const int64_t stop_ids[],
+                                      int n_stop, WhileMapped* mapped) {
+        (void) windows; (void) pos; (void) tok; (void) remaining; (void) stop_ids; (void) n_stop; (void) mapped;
+        return {Status::NotImplemented, "this model has no while decode"};
+    }
+    /// Syncs the parent graph and runs the window's error checks; `pos_out` = the position the next window takes.
+    virtual Result while_decode_finish(int64_t* pos_out) { (void) pos_out; *pos_out = -1; return {Status::NotImplemented, ""}; }
+    /// One chunk window's per-window commit bookkeeping, in order (the fed token = the row the window consumed).
+    virtual Result while_decode_commit(int32_t fed) { (void) fed; return {Status::NotImplemented, ""}; }
+    /// The poll's driver flush when nothing moves: a stalled chunk's fault or end is noticed here (the rings' pattern).
+    virtual void while_decode_flush() {}
+    /// The poll gave up: raise abort past the remaining iterations, release the waits; the note for the error line.
+    virtual std::string while_decode_stall() { return "the while chunk stalled"; }
     /// Called once on the first session when a request finishes with no slot still decoding.
     virtual void between_requests() {}
     /// Once on clean serving shutdown, after any split work has drained.

@@ -60,6 +60,14 @@ public:
     std::pair<int, int> routed_experts() const override;
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
+    // --exp while_decode: the K0 device-driven one-row windows (a bare greedy solo reply's chunks)
+    bool while_decode_supported() const override;
+    basalt::model::Result while_decode_start(int windows, int64_t pos, int32_t tok, int remaining, const int64_t* stop_ids,
+                                             int n_stop, WhileMapped* mapped) override;
+    basalt::model::Result while_decode_finish(int64_t* pos_out) override;
+    basalt::model::Result while_decode_commit(int32_t fed) override;
+    void while_decode_flush() override { (void) cudaStreamQuery(e_.ver.stream()); }
+    std::string while_decode_stall() override;
     int max_window() const override;
     int max_lookup_window() const override;
     int solo_series_rows(const SeriesHistory& h) const override;

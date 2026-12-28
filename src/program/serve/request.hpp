@@ -219,6 +219,21 @@ protected:
     bool leave_in_slot();
     Flow complete();
     template <class B> Flow decode_loop(B& b);
+    // ---- --exp while_decode=B: the K0 device-driven chunk of a bare greedy solo reply.  The base: never; a model's
+    // request class overrides both (see session_runtime.hpp's SessionRequest).
+    virtual bool while_decode_eligible() const { return false; }
+    struct WhileChunk {
+        bool ran = false;       ///< the chunk ran to its end (the caller skips the ordinary window for this round)
+        bool fatal = false;     ///< an engine error: the reply fails
+        bool eos = false;
+        bool cancelled = false;
+        int emitted = 0;
+    };
+    /// Runs up to the flag's B one-row windows in one parent-graph launch, emitting the picks as they arrive.
+    /// `ran` false: the ordinary window takes this round.  `gap_prev/armed/idle0`: the gap warning's locals.
+    virtual WhileChunk while_decode_chunk(const std::vector<int64_t>&, Clock::time_point&, bool&, double&) {
+        return {};
+    }
     virtual bool parse_begin() { return true; }
     virtual float default_relax() const { return 0.0f; }
     // ---- the end of a request

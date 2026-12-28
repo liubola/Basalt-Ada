@@ -725,6 +725,11 @@ private:
     bool solo_enter(int b, int64_t pos);
     std::string solo_err_{};   ///< why solo_enter refused with an error (a settle failed) rather than a routing decision
     void solo_leave(std::string& e);
+    // --exp while_decode: the K0 device-driven chunk (a bare greedy solo reply's windows inside one graph launch)
+    basalt::model::Result solo_while_start(const Session& slot, int windows, int64_t pos, int32_t tok, int remaining,
+                                           const int64_t* stop_ids, int n_stop,
+                                           basalt::model::ModelSession::WhileMapped* mapped);
+    basalt::model::Result solo_while_finish(int ran, int64_t pos0, int32_t tok0, int64_t* pos_out);
     basalt::core::SessionState* solo_bound_ = nullptr;
     basalt::core::SessionState* tp_solo_bound_ = nullptr;
     int solo_b_ = -1;

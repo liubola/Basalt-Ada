@@ -326,6 +326,10 @@ public:
     void upload_history(int) {}
     void mark_before_run() {}
     bool run_window(int T, int e0, int&);
+    // ---- --exp while_decode=B (decode_loop.hpp): the K0 device-driven chunk of a bare greedy solo reply
+    bool while_decode_eligible() const override;
+    WhileChunk while_decode_chunk(const std::vector<int64_t>& eos_ids, Clock::time_point& gap_prev,
+                                  bool& gap_armed, double& gap_idle0) override;
     bool take_held(int) { return false; }
     bool window_failed() const { return false; }
     bool window_refused() const { return refused_; }

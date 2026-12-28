@@ -52,6 +52,21 @@ Flow Request::decode_loop(B& b) {
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+        // --exp while_decode=B: a bare greedy solo reply runs its one-row windows inside one parent-graph
+        // launch, the picks arriving on a mapped ring (K0).  Anything but the bare shape runs the ordinary
+        // window below, unchanged.
+        if (!first_window && b.while_decode_eligible()) {
+            const Request::WhileChunk w = b.while_decode_chunk(eos_ids, prev_emit, armed, idle0);
+            if (w.fatal) {
+                std::printf("ERR %s\n", b.window_error());
+                return Flow::error;
+            }
+            if (w.ran) {
+                if (w.cancelled) { finish = "cancel"; break; }
+                if (w.eos) { finish = "stop"; break; }
+                continue;
+            }
+        }
         Host::mark(-1);
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;

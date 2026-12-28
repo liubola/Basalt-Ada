@@ -47,6 +47,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/qsa_select_wide.cu
   src/models/qwen4exp/kernels/verify_kernels.cu
   src/models/qwen4exp/kernels/l2_read.cu
+  src/models/qwen4exp/kernels/while_kernels.cu
   src/models/qwen4exp/kernels/dense_tc.cu
   src/models/qwen4exp/kernels/dense_w8a8.cu
   src/models/qwen4exp/kernels/i8p_head.cu
@@ -99,6 +100,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/verify/batch_sessions.cpp
   src/models/qwen4exp/decode/verify/gdn_fold.cpp
   src/models/qwen4exp/decode/verify/capture.cpp
+  src/models/qwen4exp/decode/verify/while.cpp
   src/models/qwen4exp/decode/verify/commit.cpp
   src/models/qwen4exp/decode/verify/cpu_warm.cpp
   src/models/qwen4exp/decode/verify/diagnostics.cpp

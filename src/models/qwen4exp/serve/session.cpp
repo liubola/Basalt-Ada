@@ -312,6 +312,38 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     return {};
 }
 
+// --exp while_decode: the K0 device-driven one-row windows.  The path runs the resident solo graphs with no
+// drafter: a drafter's per-window commits and taps hooks are host work the device loop cannot carry.
+bool Session::while_decode_supported() const {
+    if (e_.df_on || e_.dm_on || e_.mtp_on || e_.turns || !e_.solo() || e_.tp.active) return false;
+    if (e_.o.spec >= 2) return false;   // the drafter is loaded: the ordinary path
+    return e_.ver.while_supported();
+}
+
+Result Session::while_decode_start(int windows, int64_t pos, int32_t tok, int remaining, const int64_t* stop_ids,
+                                   int n_stop, WhileMapped* mapped) {
+    return e_.solo_while_start(*this, windows, pos, tok, remaining, stop_ids, n_stop, mapped);
+}
+
+Result Session::while_decode_finish(int64_t* pos_out) {
+    std::string e;
+    if (!e_.ver.while_end(e)) return {Status::Error, e};
+    *pos_out = e_.ver.while_pos();
+    return {};
+}
+
+Result Session::while_decode_commit(int32_t fed) {
+    std::string e;
+    if (!e_.ver.while_commit_tick(fed, e)) return {Status::Error, e};
+    return {};
+}
+
+std::string Session::while_decode_stall() {
+    std::string e;
+    if (!e_.ver.while_release(5000, e)) return e;
+    return "the while chunk stalled";
+}
+
 // The rows each segment of the last window keeps: the drafter's length rule and draft share learn from them, then the
 // commit, beside the drafts when they follow (draft_batch waits for it), else at once.
 Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) {

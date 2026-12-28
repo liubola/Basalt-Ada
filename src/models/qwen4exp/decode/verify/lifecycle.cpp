@@ -198,8 +198,9 @@ Verifier::~Verifier() {
     }
     if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
+    if (exec_while_) cudaGraphExecDestroy(exec_while_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
-                     h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_, h_win_};
+                     h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_, h_win_, h_ctrl_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -212,6 +213,7 @@ void Verifier::give_back() {
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& e : exec_nr_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    if (exec_while_) { cudaGraphExecDestroy(exec_while_); exec_while_ = nullptr; while_gen_ = -1; }
     for (auto& f : commit_exec_)
         for (auto& e : f)
             if (e) { cudaGraphExecDestroy(e); e = nullptr; }
@@ -464,6 +466,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_head_from_, (void**) &m_head_from_, "head_from", &err) &&
               mapped(64, (void**) &h_win_, (void**) &m_win_, "win", &err) &&
               mapped(64, (void**) &h_pprev_, (void**) &m_pprev_, "pprev", &err) &&
+              mapped(sizeof(basalt::kernels::WhileCtrl), (void**) &h_ctrl_, (void**) &m_ctrl_, "ctrl", &err) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_, "ymiss", &err) &&
               (g.adapters == nullptr || mapped(T * 4, (void**) &h_ad_, (void**) &m_ad_, "ad", &err));
     if (!ok) return false;

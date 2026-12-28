@@ -303,6 +303,47 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     return {};
 }
 
+// The K0 while chunk: the parent graph launch for a bare greedy solo reply's one-row windows.  Refused (not an
+// error): the ordinary window takes the chunk.  The chunk's windows run one host round among them (the ordinary
+// path runs one before every window); the per-window commits are the verifier's ticks (see while_decode_commit).
+Result Engine::solo_while_start(const Session& slot, int windows, int64_t pos, int32_t tok, int remaining,
+                                const int64_t* stop_ids, int n_stop,
+                                basalt::model::ModelSession::WhileMapped* mapped) {
+    std::string e;
+    const int b = slot.slot();
+    if (!df_rings(b, e)) return {Status::Refused, e};   // (no drafter on this path; the check is free)
+    if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Refused, e};
+    if (!ver.refresh_ar(e)) return {Status::Error, e};
+    basalt::model::DecodeRequest dr{};
+    basalt::kernels::SamplerParams sp = slot.sampling(dr);   // (no request sampling here: greedy)
+    sp.n_drawn = 0;
+    sp.drafts = nullptr;
+    sp.q_ids = nullptr;
+    sp.q_p = nullptr;
+    sp.q_n = 0;
+    ver.set_sampling(sp);
+    ver.set_solo_rope_offset(vis_rope_offset(b));
+    drive.d.layers = 0;
+    drive.d.experts = 0;
+    drive.d.failed = false;
+    solo_early_ = false;
+    solo_early_err_.clear();
+    tp_recover(false);
+    if (!bslot_ss.empty()) return {Status::Refused, "qwen4exp: while decode runs without slots"};
+    const bool rounded = std::exchange(round_ran_, false);
+    if (!rounded && !round_begin(1, e)) return {Status::Error, e};
+    basalt::core::Verifier::WhileMapped vm;
+    if (!ver.while_begin(windows, pos, tok, remaining, stop_ids, n_stop, &vm, e))
+        return {Status::Refused, e};   // the ordinary window takes the chunk
+    mapped->done_seq = vm.done_seq;
+    mapped->ring = vm.ring;
+    mapped->abort = vm.abort;
+    solo_T_ = 1;
+    solo_pos_ = pos;
+    solo_own_ = false;
+    return {};
+}
+
 // the rows the request keeps: the draft length rule learns from them, then they commit: the commit graph goes out once the
 // drafts' kernels are launched (solo_draft), or before whatever needs it first, so the draft runs ahead of it
 Result Engine::solo_kept(int keep) {
