@@ -874,7 +874,7 @@ __global__ void router_gemv_route(const float* x, int64_t ldx, const uint16_t* _
     if (!elected) return;
     pdl_launch_dependents();
     if (n_tok == 1) {
-        if (p.plan != nullptr) route_plan1_body<REG, KT, NORM>(logits, ids, weights, p, lane);
+        if (p.plan != nullptr) { if (warp == 0) route_plan1_body<REG, KT, NORM>(logits, ids, weights, p, lane); }
         else if (warp == 0) route_row<REG, KT, NORM, true>(logits, ids, weights, lane);
     } else {
         for (int row = warp; row < n_tok; row += BS / 32)

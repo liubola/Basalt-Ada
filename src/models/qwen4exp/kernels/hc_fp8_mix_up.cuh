@@ -12,25 +12,25 @@ namespace {
 
 // ---- the up products --------------------------------------------------------------------------------------------
 
-template <class Sg, int Tokens>
-struct GroupedUpSchedule : Fp8A8MmaSchedule<Tokens, 32, Sg::kUpGroup, Tokens / 16, 64 / Tokens, 2, 2, Cache::cg,
+template <class Sg, int Tokens, int BlockRows = 32>
+struct GroupedUpSchedule : Fp8A8MmaSchedule<Tokens, BlockRows, Sg::kUpGroup, Tokens / 16, BlockRows / 8, 2, 2, Cache::cg,
                                             Cache::ca, Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast> {
     static constexpr int kStages = Sg::kRank == Sg::kUpGroup ? 1 : 2;
-    static constexpr int kScaleOffset = kStages * (Tokens + 32) * Sg::kUpGroup;
+    static constexpr int kScaleOffset = kStages * (Tokens + BlockRows) * Sg::kUpGroup;
     static constexpr int kWeightScaleOffset = kScaleOffset + Tokens * (Sg::kRank / Sg::kUpGroup) * 4;
-    static constexpr int kNormalizedOffset = kWeightScaleOffset + 32 * 2;
-    static constexpr int kSharedBytes = kNormalizedOffset + Tokens * 32 * 2;
+    static constexpr int kNormalizedOffset = kWeightScaleOffset + BlockRows * 2;
+    static constexpr int kSharedBytes = kNormalizedOffset + Tokens * BlockRows * 2;
 };
 
 // Scales and normalized values enter shared memory with the first K group.
 // Latent (the stream route): the rank vector arrives as FP32 values (finish_small_down's SiLU outputs) and is quantized
 // here as finish_small_down quantizes it; the staged rows are copied to `updated`.
-template <class Sg, int Tokens, bool Latent>
-__global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* input, const float* input_scales,
+template <class Sg, int Tokens, bool Latent, int BlockRows = 32>
+__global__ __launch_bounds__(GroupedUpSchedule<Sg, Tokens, BlockRows>::kThreads, 2) void grouped_up_kernel(const std::uint8_t* input, const float* input_scales,
                                                             const std::uint8_t* weights, const Bf* weight_scales,
                                                             UpOutput output, const float* latent, const float* staged,
                                                             float* updated) {
-    using S = GroupedUpSchedule<Sg, Tokens>;
+    using S = GroupedUpSchedule<Sg, Tokens, BlockRows>;
     constexpr int Rows = S::kBlockRows, Group = Sg::kUpGroup, Groups = Sg::kRank / Group;
     constexpr int Threads = S::kThreads;
     static_assert(Sg::kRank % Group == 0);
