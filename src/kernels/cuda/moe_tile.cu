@@ -14,6 +14,7 @@
 #else
 #include "kernels/cuda/expert_tile.cuh"
 #endif
+#include "kernels/cuda/moe_m1_dp4a.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -324,6 +325,67 @@ void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y
 #endif
 
 }  // namespace
+
+bool m1_dp4a_supported(const Experts& e) {
+    return e.type == xt::kNvfp4 && e.hidden == kHidden && e.ff == kFf;
+}
+
+void gate_up_down_m1_dp4a_dbg(const Experts& e, const TilePlan& p, const float* x, void* hq, const float* weights,
+                             float* out, float* dbg_parts, void* stream, const uint16_t* xh, const float* shared,
+                             void* join_event) {
+    if (!m1_dp4a_supported(e) || p.pairs < 1 || p.pairs > 8) {
+        basalt::log::error("basalt", "m1_dp4a: unsupported experts (type %d, %d x %d, %d pairs)", e.type, e.hidden, e.ff,
+                           p.pairs);
+        std::abort();
+    }
+    m1::M1Args a{};
+    a.plan.ptr = p.ptr;
+    a.plan.start = p.start;
+    a.plan.n_groups = p.n_groups;
+    a.plan.dst = p.dst;
+    a.k = p.pairs;
+    a.x = x;
+    a.xh = xh;
+    a.h16 = reinterpret_cast<uint16_t*>(hq);   // the tile path's h16 region: [entries][ff] f16, pair-permuted
+    a.weights = weights;
+    a.out = out;
+    a.dbg_parts = dbg_parts;
+    a.shared = shared;
+    const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    m1::m1_gu_kernel<<<(unsigned) (32 * p.pairs), 128, m1::kGuSmem, s>>>(a);
+    check("moe m1 gu");
+    if (join_event != nullptr) check_err(cudaStreamWaitEvent(s, reinterpret_cast<cudaEvent_t>(join_event), 0), "moe m1 wait");
+    m1::m1_down_kernel<<<128u, 256, m1::kDownSmem, s>>>(a);
+    check("moe m1 down");
+}
+
+void gate_up_down_m1_dp4a(const Experts& e, const TilePlan& p, const float* x, void* hq, const float* weights,
+                          float* out, void* stream, const uint16_t* xh, const float* shared, void* join_event) {
+    gate_up_down_m1_dp4a_dbg(e, p, x, hq, weights, out, nullptr, stream, xh, shared, join_event);
+}
+
+const float* m1_weight_ones() {
+    static float* p = nullptr;
+    if (p == nullptr) {
+        float h[16];
+        for (int i = 0; i < 16; ++i) h[i] = 1.0f;
+        if (cudaMalloc((void**) &p, sizeof h) != cudaSuccess ||
+            cudaMemcpy(p, h, sizeof h, cudaMemcpyHostToDevice) != cudaSuccess) {
+            basalt::log::error("basalt", "m1_weight_ones: %s", cudaGetErrorString(cudaGetLastError()));
+            std::abort();
+        }
+    }
+    return p;
+}
+
+void m1_init() {
+    (void) m1_weight_ones();
+    if (cudaFuncSetAttribute(m1::m1_gu_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, m1::kGuSmem) != cudaSuccess ||
+        cudaFuncSetAttribute(m1::m1_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, m1::kDownSmem) != cudaSuccess) {
+        basalt::log::error("basalt", "m1 kernel smem: %s", cudaGetErrorString(cudaGetLastError()));
+        std::abort();
+    }
+}
 
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;

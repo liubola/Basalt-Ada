@@ -233,7 +233,14 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             if (read_q8) h.xq = v_.xq_;
             if (tap_read) { h.tap_bf16 = v_.df_taps_ + tap * N; h.tap_ld = v_.df_ld_; }
             if (comb_def) {   // the previous layer's combine, formed where its write is read
-                h.c_parts = v_.parts_; h.c_w = v_.w_; h.c_shared = v_.shared_; h.c_k = (int) K;
+                h.c_parts = v_.parts_;
+                if (m1_comb_) {
+                    h.c_w = basalt::kernels::moe::m1_weight_ones(); h.c_k = 1;
+                    h.c_shared = m1_sh_added_ ? nullptr : v_.shared_;
+                    m1_comb_ = false; m1_sh_added_ = false;
+                } else {
+                    h.c_shared = v_.shared_; h.c_w = v_.w_; h.c_k = (int) K;
+                }
                 comb_def = false;
             }
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
@@ -469,6 +476,15 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
                                                          (int) N, (int) g.ffn_width()));
     // the gate those rows give is applied by post's combine where that is a launch of its own (its last branch)
     sh_gate_late = sh_pair && !dm && v_.tp_sync_ == nullptr && n > 1 && !comb_next(step);
+    // the bare W=1 expert path (--exp moe_m1_a16) packs its own rows: the router need not write xh16_ for it
+    bool m1_layer = false;
+#if BASALT_CUDA_CC < 90
+    if (n == 1 && !dm && v_.ar_on() && v_.tp_sync_ == nullptr && v_.tile_type(l) == 40 &&
+        basalt::core::exp_flag("moe_m1_a16", 0) != 0) {
+        const auto& fl = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
+        m1_layer = fl.gu_type == 40 && fl.d_type == 40 && fl.up_type == 40 && fl.n_embd == 2048 && fl.n_ff == 512;
+    }
+#endif
     if (routed) {
         v_.xh_from_router_ = false;
     } else if (router_multi) {
@@ -488,10 +504,10 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
                 }
                 native_router_gemv(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE,
                                    sh_pair ? (const uint16_t*) w_gi->data : nullptr, sh_pair ? v_.sh_g_ : nullptr,
-                                   v_.ids_, v_.w_, v_.xh16_, n, N, (int) NE, (int) K, g.norm_topk,
+                                   v_.ids_, v_.w_, m1_layer ? nullptr : v_.xh16_, n, N, (int) NE, (int) K, g.norm_topk,
                                    route_planned ? &pa : nullptr, v_.route_ctr_, cs,
                                    basalt::core::exp_flag("router_v3", 0) != 0);
-                v_.xh_from_router_ = true;
+                v_.xh_from_router_ = !m1_layer;
                 if (sh_pair && sh_fork && !sh_gate_late) cudaEventRecord(v_.ev_rg_, cs);
             } else {
                 ResidentPlanArgs pa;

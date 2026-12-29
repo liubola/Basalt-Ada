@@ -23,6 +23,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/adapter.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -371,6 +372,7 @@ void Verifier::prepare_device() {
     basalt::kernels::hc_fused_init();
     basalt::kernels::wait_abort_init();
     basalt::kernels::mid_chain_init();
+    basalt::kernels::moe::m1_init();
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,

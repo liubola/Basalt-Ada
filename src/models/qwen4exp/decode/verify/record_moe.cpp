@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/kernels/quantize_act.hpp"
@@ -75,6 +76,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
     // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
     // or company (expert_tile.cuh), so the same entry gives the same row on every path below
     const int tty = v_.tile_type(l);
+    bool m1_used = false, m1_sh_used = false;
     auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
                      const int32_t* gt, float* dst_buf) {
         const auto& f = lay.fmt[(size_t) l];
@@ -85,6 +87,24 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         ex.type = tty;
         const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
 #if BASALT_CUDA_CC < 90
+        if (n == 1 && tty == 40 && !dm && v_.ar_on() && v_.tp_sync_ == nullptr &&
+            basalt::core::exp_flag("moe_m1_a16", 0) != 0 && basalt::kernels::moe::m1_dp4a_supported(ex)) {
+            // the shared expert's row is folded into the down kernel when its stream is already joined after it;
+            // otherwise the combine adds it (the outlier `sh_fork` case joins the side stream before the down kernel)
+            const bool sh_fork_m1 = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
+            const float* const sh = v_.shared_;
+            if (sh_fork_m1)
+                basalt::kernels::moe::gate_up_down_m1_dp4a(
+                    ex, tp, v_.mixed_, v_.hit_scratch_, v_.w_, dst_buf, cs,
+                    v_.xh_from_router_ ? (const uint16_t*) v_.xh16_ : nullptr, sh, (void*) v_.ev_join_);
+            else
+                basalt::kernels::moe::gate_up_down_m1_dp4a(
+                    ex, tp, v_.mixed_, v_.hit_scratch_, v_.w_, dst_buf, cs,
+                    v_.xh_from_router_ ? (const uint16_t*) v_.xh16_ : nullptr, sh, nullptr);
+            m1_used = true;
+            m1_sh_used = (sh != nullptr);
+            return;
+        }
         if (ex.type == 40 && !v_.xh_from_router_) {   // the fused router packed the rows (NVFP4 reads them);
             // every other path packs them here (the tile kernels read the f16 rows only)
             const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
@@ -187,6 +207,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         }
         moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
     }
+    if (m1_used) { m1_comb_ = true; m1_sh_added_ = m1_sh_used; }
     if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
@@ -248,6 +269,13 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             PdlScope pc(pdl);   // after the experts' last kernel
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs, sh_gate_late ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (m1_comb_) {
+        try {
+            basalt::kernels::native_moe_combine(v_.parts_, basalt::kernels::moe::m1_weight_ones(),
+                                                m1_sh_added_ ? nullptr : v_.shared_, v_.bo_, N, 1, cs);
+        } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+        m1_comb_ = false;
+        m1_sh_added_ = false;
     } else
     for (int t = 0; t < T; ++t) {
         MoEBuffers mb = ss.moe;
@@ -291,6 +319,13 @@ void Verifier::WindowRecorder::read_ahead(int64_t step, bool ffn) {
 
 void Verifier::WindowRecorder::flush_comb() {
     comb_def = false;
+    if (m1_comb_) {
+        basalt::kernels::native_moe_combine(v_.parts_, basalt::kernels::moe::m1_weight_ones(),
+                                            m1_sh_added_ ? nullptr : v_.shared_, v_.bo_, g.n_embd, 1, cs);
+        m1_comb_ = false;
+        m1_sh_added_ = false;
+        return;
+    }
     basalt::kernels::native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, g.n_embd, K, T, cs);
 }
 

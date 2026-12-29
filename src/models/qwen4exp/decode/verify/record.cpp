@@ -35,6 +35,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
 bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
+    m1_comb_ = false;
+    m1_sh_added_ = false;
     if (!inputs()) return false;
     fuse_head_gr = (v_.le_ == g.n_layers) &&
                    ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&

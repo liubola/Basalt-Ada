@@ -559,6 +559,14 @@ basalt_gpu_test(NAME native_grouped_parity COMMAND native_grouped_parity)
 # dec_moe_glue (plan built inside, gate/up pair kernel, SwiGLU, down) bitwise vs native_expert_grouped, every covered pair
 basalt_gpu_test(NAME native_grouped_parity_glue COMMAND native_grouped_parity --glue)
 set_tests_properties(native_grouped_parity_glue PROPERTIES TIMEOUT 300)
+# the bare M_e=1 NVFP4 expert path (--exp moe_m1_a16, moe_m1_dp4a.cuh) bitwise vs the tile path: per-entry h and y
+# (synthetic blobs, several x rows, slot permutations, router weights) and the engine combine over its row
+add_executable(moe_m1_parity tests/models/qwen4exp/kernels/moe_m1_parity.cu)
+set_target_properties(moe_m1_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(moe_m1_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(moe_m1_parity PRIVATE model_qwen4exp_kernels kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME moe_m1_parity COMMAND moe_m1_parity)
+set_tests_properties(moe_m1_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a layer whose gate and up rows differ in type: the decode kernels per half bitwise vs the uniform ones, the persistent
 # kernel vs grouped, the CPU tier vs its row kernels, all against a double reference
 add_executable(mixed_gu_parity tests/models/qwen4exp/kernels/mixed_gu_parity.cpp)

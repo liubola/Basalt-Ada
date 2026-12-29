@@ -111,6 +111,8 @@ struct Verifier::WindowRecorder {
     int mid_ord = 0;   // the mid chain's launches so far in this graph
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
+    bool m1_comb_ = false;   // the deferred combine's row 0 already holds the M_e=1 path's weighted sum
+    bool m1_sh_added_ = false;   // ... and the shared expert's row was already added to it
     void flush_comb();
     void read_ahead(int64_t step, bool ffn);   // the step's mixer or FFN weights into L2, ahead of the kernels that take them
     bool fp8_read(int64_t l) const;   // layer l's hyper-connection read takes FP8 rows

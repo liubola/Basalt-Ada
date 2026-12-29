@@ -63,6 +63,24 @@ struct TilePlan {
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream);
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream);
 
+/// The bare W=1 (M_e = 1) NVFP4 path (--exp moe_m1_a16): gate/up + SwiGLU -> f16 h in `hq`, then
+/// down + the top-k router weighted sum into row 0 of `out` (the parts buffer).  `p.pairs` is k (one entry per group);
+/// `weights` is the router's k weights.  Supported for the 2048 x 512 NVFP4 layers only.
+bool m1_dp4a_supported(const Experts& e);
+void gate_up_down_m1_dp4a(const Experts& e, const TilePlan& p, const float* x, void* hq, const float* weights,
+                          float* out, void* stream, const uint16_t* xh = nullptr, const float* shared = nullptr,
+                          void* join_event = nullptr);
+/// As gate_up_down_m1_dp4a, additionally writing each entry's y row [k][hidden] (indexed by plan slot) to `dbg_parts`
+/// (tests: bitwise parity against gate_up_tile/down_tile's per-entries; pass nullptr in production).  `xh` (optional)
+/// is the already packed pair-permuted f16 row (rows_xh's layout, as the router's GEMV writes it); nullptr packs x.
+void gate_up_down_m1_dp4a_dbg(const Experts& e, const TilePlan& p, const float* x, void* hq, const float* weights,
+                             float* out, float* dbg_parts, void* stream, const uint16_t* xh = nullptr,
+                             const float* shared = nullptr, void* join_event = nullptr);
+/// Device [16] of 1.0f used as the combine's unit weight when the path's row 0 holds the combined output; init once
+/// before graph capture.
+const float* m1_weight_ones();
+void m1_init();
+
 
 /// The peer tier's tile products: a layer whose layout is NVFP4 or MXFP8 (gate, up and down one type, the SwiGLU as the
 /// layout names it) at a width the launcher is built for takes them in place of native_expert_grouped. The activations
