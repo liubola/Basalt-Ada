@@ -49,6 +49,7 @@ __global__ __launch_bounds__(GroupedUpSchedule<Sg, Tokens, BlockRows>::kThreads,
         input_scales += (std::size_t) c0 * Groups;
         output.z += (std::int64_t) c0 * Sg::kTotal;
         output.x += (std::int64_t) c0 * Sg::kWidth;
+        if (output.tap_bf16 != nullptr) output.tap_bf16 += (std::int64_t) c0 * output.tap_ld;
         output.columns = min(Tokens, output.columns - c0);
     }
     const auto stage_weight = [&](int slot, int group) {
@@ -219,7 +220,9 @@ __global__ __launch_bounds__(128, 4) void grouped_up_wide_kernel(const std::uint
         const int cols = min(Tokens, total_columns - c0);
         const std::uint8_t* const inp = input + (std::size_t) c0 * Sg::kRank;
         const float* const isc = input_scales + (std::size_t) c0;
-        UpOutput sub_out{output.z + (std::int64_t) c0 * Sg::kTotal, output.x + (std::int64_t) c0 * Sg::kWidth, cols};
+        UpOutput sub_out{output.z + (std::int64_t) c0 * Sg::kTotal, output.x + (std::int64_t) c0 * Sg::kWidth,
+                         output.tap_bf16 != nullptr ? output.tap_bf16 + (std::int64_t) c0 * output.tap_ld : nullptr,
+                         output.tap_ld, cols};
         if (ch > 0) __syncthreads();
 #pragma unroll
         for (int i = 0; i < Tokens * (Group / 16) / Threads; ++i) {

@@ -257,8 +257,8 @@ bool Verifier::while_release(int timeout_ms, std::string& err) {
         h_ctrl_->abort = 1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
     }
-    const bool drained = release_gpu_waits(timeout_ms);
-    basalt::log::warn("basalt verify", "the while chunk stalled (%s)%s", released_note(drained).c_str(),
+    const cudaError_t release_status = release_gpu_waits(timeout_ms);
+    basalt::log::warn("basalt verify", "the while chunk stalled (%s)%s", released_note(release_status).c_str(),
                  peer_released().c_str());
     return true;
 }

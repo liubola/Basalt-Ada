@@ -138,6 +138,8 @@ struct Read {
     const Bf* inject;    // [4][4H] or null
     float* inject_out;   // [m][4] raw dots
     float* mixed;        // [m][H]
+    std::uint16_t* tap_bf16;
+    std::int64_t tap_ld;
 };
 
 // whether the stream route stages R' for the up kernel to copy to R_out
@@ -180,7 +182,7 @@ void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, 
     constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
     const int bytes = prepare_shared<S::kSharedBytes, kernel>();
     const dim3 grid(G::kTotal / S::kBlockRows);
-    const UpOutput output{s.normalized, r.mixed, m};
+    const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m};
     const float* staged = stage ? s.staged : nullptr;
     if (plain)
         kernel<<<grid, S::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
@@ -248,7 +250,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
     const int controls = with_segments(m, [&]<class Sg, int, int>() { return down_control_elements<Sg>(m, inject); });
     const std::uint8_t* ucodes = s.codes;
     const float* uscales = s.controls + controls;
-    const UpOutput output{s.normalized, r.mixed, m};
+    const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m};
     // the up product in tiles of 16 columns (or 4x16 weight-cached for m > 16), for every window width the same bits a column
     using Sg = Segment<16, 16>;
     using S = GroupedUpSchedule<Sg, 16>;
@@ -286,7 +288,8 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
     if ((a.tap_bf16 != nullptr && a.tap_ld < a.n_embd) ||
         a.T < 1 || a.T > kMaxColumns || a.n_embd != G::kWidth || (a.apply && a.inj_prev == nullptr) ||
         (a.c_parts != nullptr && (a.c_k < 1 || a.c_k > kMaxParts)) ||
-        (a.w_inject != nullptr && a.inject_out == nullptr)) {
+        (a.w_inject != nullptr && a.inject_out == nullptr) ||
+        (a.tap_bf16 != nullptr && (a.tap_ld < a.n_embd || (a.tap_ld & 1) != 0 || ((std::uintptr_t) a.tap_bf16 & 3) != 0))) {
         basalt::log::error("basalt", "hc read: invalid read (%d tokens at width %d)", a.T, a.n_embd);
         std::abort();
     }
@@ -294,6 +297,8 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
     r.inject = reinterpret_cast<const Bf*>(a.w_inject);
     r.inject_out = a.w_inject != nullptr ? a.inject_out : nullptr;
     r.mixed = a.mixed;
+    r.tap_bf16 = a.tap_bf16;
+    r.tap_ld = a.tap_ld;
     mode = !a.apply ? Mode::None : a.c_parts != nullptr ? Mode::Parts : Mode::Block;
     return true;
 }

@@ -123,11 +123,11 @@ int main() {
     if (failures != 0) return 1;
 
     // the taps of rows at positions kFloor .. kFloor + kRows - 1 go into A's rings
-    float* taps = nullptr;
-    std::vector<float> taps_host((size_t) kRows * (size_t) kN);
-    for (size_t i = 0; i < taps_host.size(); ++i) taps_host[i] = 0.25f + (float) (i % 16) * 0.03125f;
-    if (cudaMalloc(&taps, taps_host.size() * 4) != cudaSuccess ||
-        cudaMemcpy(taps, taps_host.data(), taps_host.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+    uint16_t* taps = nullptr;
+    std::vector<uint16_t> taps_host((size_t) kRows * (size_t) kN);
+    for (size_t i = 0; i < taps_host.size(); ++i) taps_host[i] = (uint16_t) (0x3C00 + (i % 64));
+    if (cudaMalloc(&taps, taps_host.size() * 2) != cudaSuccess ||
+        cudaMemcpy(taps, taps_host.data(), taps_host.size() * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
         std::printf("FAIL   taps on the device\n");
         return 1;
     }

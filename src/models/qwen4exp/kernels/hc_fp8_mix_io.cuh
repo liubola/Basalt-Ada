@@ -152,8 +152,10 @@ __device__ __forceinline__ Bf16x8Pack normalize8(const float (&v)[8], const floa
 // ---- outputs (mix/fp8/kernel/output.cuh) ----------------------------------------------------------------------------
 
 struct UpOutput {
-    const Bf* z;     // the normalized rows, BF16 [m][4H]
-    float* x;        // the mixed rows, FP32 [m][H]
+    const Bf* z;             // the normalized rows, BF16 [m][4H]
+    float* x;                // the mixed rows, FP32 [m][H]
+    std::uint16_t* tap_bf16; // optional BF16 tap output, [m][tap_ld]
+    std::int64_t tap_ld;
     int columns;
 };
 
@@ -192,9 +194,16 @@ struct PackedGateOutput {
                         acc[pair].y += __fmul_rn(gates[pair].y, x.y);
                     }
                 }
+                const float v[8] = {acc[0].x * .25F, acc[0].y * .25F, acc[1].x * .25F, acc[1].y * .25F,
+                                    acc[2].x * .25F, acc[2].y * .25F, acc[3].x * .25F, acc[3].y * .25F};
                 float* out = o.x + token * G::kWidth + first / G::kStreams + d;
-                store_vec(out, make_float4(acc[0].x * .25F, acc[0].y * .25F, acc[1].x * .25F, acc[1].y * .25F));
-                store_vec(out + 4, make_float4(acc[2].x * .25F, acc[2].y * .25F, acc[3].x * .25F, acc[3].y * .25F));
+                store_vec(out, make_float4(v[0], v[1], v[2], v[3]));
+                store_vec(out + 4, make_float4(v[4], v[5], v[6], v[7]));
+                if (o.tap_bf16 != nullptr) {
+                    std::uint16_t* tp = o.tap_bf16 + token * o.tap_ld + first / G::kStreams + d;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) tp[j] = __bfloat16_as_ushort(__float2bfloat16_rn(v[j]));
+                }
             }
         }
     }
@@ -257,8 +266,14 @@ struct A8UpEpilogue {
                     sum.x += x.x;
                     sum.y += x.y;
                 }
+                const float v0 = sum.x * .25F, v1 = sum.y * .25F;
                 *reinterpret_cast<float2*>(o.x + std::int64_t(token0 + t) * G::kWidth + first / 4 + d) =
-                    make_float2(sum.x * .25F, sum.y * .25F);
+                    make_float2(v0, v1);
+                if (o.tap_bf16 != nullptr) {
+                    std::uint16_t* tp = o.tap_bf16 + std::int64_t(token0 + t) * o.tap_ld + first / 4 + d;
+                    tp[0] = __bfloat16_as_ushort(__float2bfloat16_rn(v0));
+                    tp[1] = __bfloat16_as_ushort(__float2bfloat16_rn(v1));
+                }
             }
         }
     }
