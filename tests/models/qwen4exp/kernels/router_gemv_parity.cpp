@@ -92,12 +92,14 @@ int main() {
 
     long bad = 0, windows = 0, ties = 0;
     const Case cases[] = {{256, 8}, {512, 10}, {512, 8}, {256, 10}};
+    for (int mode = 0; mode < 2; ++mode)
     for (int it = 0; it < 600; ++it) {
         const Case cs = cases[it % 4];
         const int NE = cs.ne, K = cs.k;
         const bool plan_case = it % 7 != 3;   // every seventh window: the planless (router_multi-shaped) call
-        const int nt = plan_case ? 1 + (int) (rng() % std::min(MAXT, kRouterGemvPlanMax / K))
-                                 : 1 + (int) (rng() % (MAXT - 1));
+        int nt = plan_case ? 1 + (int) (rng() % std::min(MAXT, kRouterGemvPlanMax / K))
+                           : 1 + (int) (rng() % (MAXT - 1));
+        if (it % 3 == 0) nt = 1;   // the single-row path (--exp router_v3) is the hot one
         const bool with_extra = it % 3 == 0;
         const bool with_xh = it % 2 == 0;
         std::vector<int32_t> res((size_t) NE);
@@ -127,7 +129,7 @@ int main() {
             pa.plan = plan_case ? dplan1 : nullptr; pa.capx = capx_max; pa.plan_err = (uint32_t*) de1;
             native_router_gemv(dx, NIN, dw, dl1, NE, with_extra ? dw : nullptr, with_extra ? dsh1 : nullptr,
                                di1, dw1, with_xh ? dxh1 : nullptr, nt, NIN, NE, K, true,
-                               plan_case ? &pa : nullptr, dctr, s);
+                               plan_case ? &pa : nullptr, dctr, s, mode != 0);
         }
         if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("router_gemv_parity: CUDA error\n"); return 1; }
         unsigned ctr_after = 1;
@@ -166,8 +168,8 @@ int main() {
         }
         bad += !logits_same || !picks_same || !plan_same || !extra_same || !xh_same || ctr_after != 0;
         if (!logits_same || !picks_same || !plan_same || !extra_same || !xh_same)
-            std::printf("window %d: NE %d K %d nt %d plan %d extra %d xh %d -- logits %d picks %d plan %d extra %d xh %d\n",
-                        it, NE, K, nt, (int) plan_case, (int) with_extra, (int) with_xh, (int) !logits_same,
+            std::printf("window mode %d %d: NE %d K %d nt %d plan %d extra %d xh %d -- logits %d picks %d plan %d extra %d xh %d\n",
+                        mode, it, NE, K, nt, (int) plan_case, (int) with_extra, (int) with_xh, (int) !logits_same,
                         (int) !picks_same, (int) !plan_same, (int) !extra_same, (int) !xh_same);
         // the tie groups really tie in the logits (so the index rule is what the picks exercise)
         for (int e = 0; e + 3 < NE; e += 8) ties += std::memcmp(&l0[(size_t) e], &l0[(size_t) e + 1], 4 * 3) == 0;

@@ -888,6 +888,262 @@ __global__ void router_gemv_route(const float* x, int64_t ldx, const uint16_t* _
     }
 }
 
+// fire-and-forget global tally add (same value and relaxed semantics as atomicAdd with its result unused)
+__device__ __forceinline__ void red_add_u32(uint32_t* ptr, uint32_t val) {
+    asm volatile("red.relaxed.gpu.global.add.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+// --exp router_v3 (n_expert == 256, k == 8, n_tok == 1): the single-row router with the GEMV's four weight pairs
+// loaded together, the block reduction tree specialized to one item, the softmax expf / sum / scale / threshold
+// spread over the block's eight warps, and - after the top-k ranking - a warp-specialized tail: warp 0 tallies and
+// checks the plan, warp 1 writes the picks' weights, warp 2 writes the pick ids and the plan's static fields and
+// pointers.  Every logit, pick, weight, plan byte and tally is router_gemv_route's n_tok == 1 branch's.
+template <int REG, int KT, bool NORM>
+__launch_bounds__(256, 1)
+__global__ void router_gemv_route1(const float* x, int64_t ldx, const uint16_t* __restrict__ w,
+                                   float* __restrict__ logits, int64_t ldy, const uint16_t* __restrict__ w1,
+                                   float* __restrict__ y1, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                   uint16_t* __restrict__ xh, int n_tok, int n1, ResidentPlanArgs p, unsigned* ctr) {
+    static_assert(REG == 8, "router_v3 single row is built for 256 experts");
+    constexpr int BS = 256, NPAIRS = 1024, NOUT = REG * 32;
+    pdl_wait();
+    if (p.plan != nullptr && blockIdx.x == 0 && threadIdx.x < 8) {
+        const long long capx0 = p.capx;
+        const long long ptr_off0 = ((4 + (capx0 + 1) + 2 * capx0) + 1) & ~1ll;
+        long long woff = 0;
+        switch (threadIdx.x) {
+            case 0: woff = 0; break;
+            case 1: woff = 4; break;
+            case 2: woff = 4 + capx0 + 1; break;
+            case 3: woff = 4 + 2 * capx0 + 1; break;
+            case 4: woff = ptr_off0; break;
+            case 5: woff = ptr_off0 + 4 * capx0; break;
+            case 6: woff = 4 + capx0; break;
+            default: woff = ptr_off0 + 2 * capx0; break;
+        }
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p.plan + woff));
+    } else if (p.plan != nullptr && p.res != nullptr && p.n_expert == NOUT && blockIdx.x == 0 && threadIdx.x < 16) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p.res + (threadIdx.x - 8) * 32));
+    }
+    const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int r = (int) blockIdx.x;
+    const bool extra = r == NOUT;
+    const uint32_t* __restrict__ wr = reinterpret_cast<const uint32_t*>(extra ? w1 : w + (size_t) r * (NPAIRS * 2));
+    const uint32_t wv0 = wr[t], wv1 = wr[t + BS], wv2 = wr[t + 2 * BS], wv3 = wr[t + 3 * BS];
+    const float2* xp = reinterpret_cast<const float2*>(x);
+    const float2 xv0 = __ldg(&xp[t]), xv1 = __ldg(&xp[t + BS]), xv2 = __ldg(&xp[t + 2 * BS]), xv3 = __ldg(&xp[t + 3 * BS]);
+    float acc = 0.0f;
+    acc = __fmaf_rn(f32_from_bf16((uint16_t) wv0), xv0.x, acc);
+    acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv0 >> 16)), xv0.y, acc);
+    acc = __fmaf_rn(f32_from_bf16((uint16_t) wv1), xv1.x, acc);
+    acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv1 >> 16)), xv1.y, acc);
+    acc = __fmaf_rn(f32_from_bf16((uint16_t) wv2), xv2.x, acc);
+    acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv2 >> 16)), xv2.y, acc);
+    acc = __fmaf_rn(f32_from_bf16((uint16_t) wv3), xv3.x, acc);
+    acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv3 >> 16)), xv3.y, acc);
+    float v = acc;
+    v += __shfl_xor_sync(0xffffffffu, v, 16);
+    v += __shfl_xor_sync(0xffffffffu, v, 8);
+    v += __shfl_xor_sync(0xffffffffu, v, 4);
+    v += __shfl_xor_sync(0xffffffffu, v, 2);
+    v += __shfl_xor_sync(0xffffffffu, v, 1);
+    __shared__ float s_wsum[8];
+    __shared__ int32_t s_res[NOUT];
+    __align__(16) __shared__ float s_val[NOUT];
+    __shared__ uint32_t s_wmax[8];
+    __align__(16) __shared__ uint32_t s_emax[8];
+    __shared__ uint32_t s_ch[NOUT];
+    __shared__ int32_t s_ce[NOUT];
+    __align__(16) __shared__ uint32_t s_th[KT];
+    __align__(16) __shared__ int32_t s_te[KT];
+    __shared__ int s_n;
+    __shared__ int s_elected;
+    if (lane == 0) s_wsum[warp] = v;
+    if (xh != nullptr && !extra && t < 4) {
+        const int rem = r + 256 * t;
+        const int A = 16 * (rem >> 3) + (rem & 7);
+        const __half2 h = __floats2half2_rn(__ldg(&x[A]), __ldg(&x[A + 8]));
+        reinterpret_cast<uint32_t*>(xh)[rem] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    __syncthreads();
+    if (t == 0) {
+        const float* q = s_wsum;
+        const float total = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+        if (extra) y1[0] = total;
+        else logits[r] = total;
+    }
+    if (t == 0) {
+        unsigned done;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(done) : "l"(ctr) : "memory");
+        const bool elected = done == (unsigned) ((NOUT + (n1 > 0 ? 1 : 0)) * (int) gridDim.y) - 1;
+        s_elected = elected ? 1 : 0;
+        if (elected) *ctr = 0;
+    }
+    __syncthreads();
+    if (!s_elected) return;
+    pdl_launch_dependents();
+    const bool with_plan = p.plan != nullptr;
+    const bool preload = with_plan && p.res != nullptr && p.n_expert == NOUT;
+    if (preload && warp == 0) {
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int c4 = lane + 32 * q;
+            const unsigned sa = (unsigned) __cvta_generic_to_shared(s_res + 4 * c4);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(sa), "l"(p.res + 4 * c4) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+    const float lg = __ldcg(&logits[t]);
+    const uint32_t lk = __isnanf(lg) ? 0x007fffffu : ordered_bits(lg);
+    const uint32_t lwm = __reduce_max_sync(0xffffffffu, lk);
+    if (lane == 0) s_wmax[warp] = lwm;
+    __syncthreads();
+    const uint4 mm0 = *reinterpret_cast<const uint4*>(&s_wmax[0]);
+    const uint4 mm1 = *reinterpret_cast<const uint4*>(&s_wmax[4]);
+    const uint32_t mb = max(max(max(mm0.x, mm0.y), max(mm0.z, mm0.w)), max(max(mm1.x, mm1.y), max(mm1.z, mm1.w)));
+    const float maximum = ordered_float(mb);
+    const float my_exp = expf(lg - maximum);
+    s_val[t] = my_exp;
+    const uint32_t eh = __isnanf(my_exp) ? 0u : ordered_bits(my_exp);
+    const uint32_t wm = __reduce_max_sync(0xffffffffu, eh);
+    if (lane == 0) s_emax[warp] = wm;
+    if (t == 0) s_n = 0;
+    __syncthreads();
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < REG; ++i) sum += s_val[lane + i * 32];
+    const float reciprocal = 1.0f / warp_sum(sum);
+    float val = my_exp * reciprocal;
+    if (__isnanf(val)) val = -FLT_MAX;
+    const uint32_t head = ordered_bits(val);
+    const uint4 m0 = *reinterpret_cast<const uint4*>(&s_emax[0]);
+    const uint4 m1 = *reinterpret_cast<const uint4*>(&s_emax[4]);
+    const uint32_t te = min(min(min(m0.x, m0.y), min(m0.z, m0.w)), min(min(m1.x, m1.y), min(m1.z, m1.w)));
+    const uint32_t theta = te == 0u ? 0u : ordered_bits(ordered_float(te) * reciprocal);
+    const bool cand = head >= theta;
+    const unsigned cm = __ballot_sync(0xffffffffu, cand);
+    int base = 0;
+    if (lane == 0 && cm) base = atomicAdd(&s_n, __popc(cm));
+    base = __shfl_sync(0xffffffffu, base, 0);
+    if (cand) {
+        const int at = base + __popc(cm & ((1u << lane) - 1u));
+        s_ch[at] = head;
+        s_ce[at] = t;
+    }
+    __syncthreads();
+    const int total = s_n;
+    if (total <= 32) {
+        if (warp >= 3) return;
+        if (warp == 0) {
+            const bool has = lane < total;
+            const uint32_t my_h = has ? s_ch[lane] : 0u;
+            const int my_e = has ? s_ce[lane] : 0x7fffffff;
+            const unsigned long long myk = has ? (((unsigned long long) my_h << 32) | (uint32_t) ~(uint32_t) my_e) : 0ull;
+            int rank = 0;
+            if (total <= 16) {
+#pragma unroll
+                for (int d = 0; d < 16; ++d) {
+                    const unsigned long long ok = __shfl_sync(0xffffffffu, myk, d);
+                    rank += ok > myk;
+                }
+            } else {
+#pragma unroll
+                for (int d = 0; d < 32; ++d) {
+                    const unsigned long long ok = __shfl_sync(0xffffffffu, myk, d);
+                    rank += ok > myk;
+                }
+            }
+            if (has && rank < KT) { s_th[rank] = my_h; s_te[rank] = my_e; }
+            __syncwarp();
+        }
+        asm volatile("barrier.sync 1, 96;" ::: "memory");
+    } else {
+        if (t < total) {
+            const uint32_t h = s_ch[t];
+            const int e = s_ce[t];
+            int rank = 0;
+            for (int d = 0; d < total; ++d) {
+                const uint32_t oh = s_ch[d];
+                const int oe = s_ce[d];
+                rank += (oh > h) || (oh == h && oe < e);
+            }
+            if (rank < KT) { s_th[rank] = h; s_te[rank] = e; }
+        }
+        __syncthreads();
+        if (warp >= 3) return;
+    }
+    if (warp == 1) {
+        const float selected = lane < KT ? ordered_float(s_th[lane]) : 0.0f;
+        float selected_sum = 0.0f;
+        if constexpr (KT == 8) {
+            const uint4 th0 = *reinterpret_cast<const uint4*>(&s_th[0]);
+            const uint4 th1 = *reinterpret_cast<const uint4*>(&s_th[4]);
+            const int4 te0 = *reinterpret_cast<const int4*>(&s_te[0]);
+            const int4 te1 = *reinterpret_cast<const int4*>(&s_te[4]);
+            const uint32_t th[8] = {th0.x, th0.y, th0.z, th0.w, th1.x, th1.y, th1.z, th1.w};
+            const int te8[8] = {te0.x, te0.y, te0.z, te0.w, te1.x, te1.y, te1.z, te1.w};
+#pragma unroll
+            for (int rr = 0; rr < 8; ++rr)
+                if ((te8[rr] & 31) == lane) selected_sum += ordered_float(th[rr]);
+        } else {
+#pragma unroll
+            for (int rr = 0; rr < KT; ++rr)
+                if ((s_te[rr] & 31) == lane) selected_sum += ordered_float(s_th[rr]);
+        }
+        selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+        const float inverse_selected_sum = 1.0f / selected_sum;
+        if (lane < KT) weights[lane] = NORM ? selected * inverse_selected_sum : selected;
+        return;
+    }
+    if (warp == 2) {
+        if (with_plan) {
+            const int expert = lane < KT ? s_te[lane] : 0;
+            const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert
+                                     ? p.res[expert] : -1;
+            const bool bad = __ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u;
+            if (!bad) {
+                const long long capx = p.capx;
+                int32_t* counts = p.plan;
+                int32_t* start = p.plan + 4;
+                int32_t* dst = start + capx + 1;
+                int32_t* tok = dst + capx;
+                const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+                unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
+                int32_t* start2 = p.plan + ptr_off + 4 * capx;
+                if (lane < KT) {
+                    ids[lane] = expert;
+                    ptr[lane] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
+                    start[lane] = lane; dst[lane] = lane; tok[lane] = 0;
+                }
+                if (lane == 0) {
+                    start[KT] = KT;
+                    start2[0] = KT;
+                    counts[0] = KT;
+                    counts[1] = KT;
+                    counts[2] = 0;
+                }
+            }
+        }
+        return;
+    }
+    const int mine = lane < KT ? s_te[lane] : 0;
+    if (preload) {
+        asm volatile("cp.async.wait_all;" ::: "memory");
+        __syncwarp();
+    }
+    if (with_plan) {
+        const int expert = mine;
+        const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert
+                                 ? (preload ? s_res[expert] : p.res[expert]) : -1;
+        if (p.tally != nullptr && slot >= 0) red_add_u32(&p.tally[expert], 1u);
+        const bool bad = __ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u;
+        if (bad) {
+            if (lane == 0) {
+                p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
+                if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+            }
+        }
+    }
+}
 using GemvRouteFn = void (*)(const float*, int64_t, const uint16_t*, float*, int64_t, const uint16_t*, float*,
                              int32_t*, float*, uint16_t*, int, int, ResidentPlanArgs, unsigned*);
 GemvRouteFn gemv_route_fn(int n_expert, int k, bool norm) {
@@ -895,6 +1151,10 @@ GemvRouteFn gemv_route_fn(int n_expert, int k, bool norm) {
     if (n_expert == 256 && k == 8) return norm ? router_gemv_route<8, 8, true> : router_gemv_route<8, 8, false>;
     if (n_expert == 512 && k == 8) return norm ? router_gemv_route<16, 8, true> : router_gemv_route<16, 8, false>;
     if (n_expert == 256 && k == 10) return norm ? router_gemv_route<8, 10, true> : router_gemv_route<8, 10, false>;
+    return nullptr;
+}
+GemvRouteFn gemv_route1_fn(int n_expert, int k, bool norm) {
+    if (n_expert == 256 && k == 8) return norm ? router_gemv_route1<8, 8, true> : router_gemv_route1<8, 8, false>;
     return nullptr;
 }
 
@@ -1031,7 +1291,7 @@ bool native_router_gemv_supported(int64_t n_in, int64_t n_expert, int64_t k) {
 void native_router_gemv(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
                         const uint16_t* w1, float* y1, int32_t* ids, float* weights, uint16_t* xh,
                         int n_tok, int64_t n_in, int n_expert, int k, bool norm, const ResidentPlanArgs* plan,
-                        unsigned* ctr, void* stream) {
+                        unsigned* ctr, void* stream, bool v3) {
     const GemvRouteFn fn = gemv_route_fn(n_expert, k, norm);
     if (fn == nullptr || n_in != 2048)
         throw std::invalid_argument("native router gemv: not built for these experts, picks and width");
@@ -1053,8 +1313,13 @@ void native_router_gemv(const float* x, int64_t ldx, const uint16_t* w, float* l
     ResidentPlanArgs p;
     if (plan != nullptr) p = *plan;
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
-    launch_pdl(fn, dim3((unsigned) (n_expert + n1), tiles), dim3(256), 0, static_cast<cudaStream_t>(stream),
-               x, ldx, w, logits, ldy, w1, y1, ids, weights, xh, n_tok, n1, p, ctr);
+    const GemvRouteFn fn1 = (v3 && n_tok == 1) ? gemv_route1_fn(n_expert, k, norm) : nullptr;
+    if (fn1 != nullptr)
+        launch_pdl(fn1, dim3((unsigned) (n_expert + n1), 1), dim3(256), 0, static_cast<cudaStream_t>(stream),
+                   x, ldx, w, logits, ldy, w1, y1, ids, weights, xh, n_tok, n1, p, ctr);
+    else
+        launch_pdl(fn, dim3((unsigned) (n_expert + n1), tiles), dim3(256), 0, static_cast<cudaStream_t>(stream),
+                   x, ldx, w, logits, ldy, w1, y1, ids, weights, xh, n_tok, n1, p, ctr);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

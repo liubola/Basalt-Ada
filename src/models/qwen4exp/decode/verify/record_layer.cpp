@@ -319,7 +319,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(step, 16);
     bool routed = false;   // the fused read ran the router too
-    const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
+    static const bool sh_fork_on = basalt::core::exp_flag("sh_fork", 1) != 0;
+    const bool sh_fork = sh_fork_on && !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
     // the ring on its own stream, forked after the router, joined where the side branch is
@@ -488,7 +489,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
                 native_router_gemv(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE,
                                    sh_pair ? (const uint16_t*) w_gi->data : nullptr, sh_pair ? v_.sh_g_ : nullptr,
                                    v_.ids_, v_.w_, v_.xh16_, n, N, (int) NE, (int) K, g.norm_topk,
-                                   route_planned ? &pa : nullptr, v_.route_ctr_, cs);
+                                   route_planned ? &pa : nullptr, v_.route_ctr_, cs,
+                                   basalt::core::exp_flag("router_v3", 0) != 0);
                 v_.xh_from_router_ = true;
                 if (sh_pair && sh_fork && !sh_gate_late) cudaEventRecord(v_.ev_rg_, cs);
             } else {

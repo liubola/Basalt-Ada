@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/layer_ops.cpp - the GDN and MoE layer operations and the quantized projection dispatch.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -208,7 +209,8 @@ project_bf16(x, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert
 if (native_router_gemv_supported(g.n_embd, g.n_expert, k) && g.norm_topk) {
     try { native_router_gemv(x, g.n_embd, (const uint16_t*) w_router->data, b.logits, g.n_expert, w_extra,
                              w_extra != nullptr ? b.sh_g1 : nullptr, b.ids, b.weights, nullptr, 1, g.n_embd,
-                             (int) g.n_expert, (int) k, g.norm_topk, nullptr, b.route_ctr, stream); }
+                             (int) g.n_expert, (int) k, g.norm_topk, nullptr, b.route_ctr, stream,
+                             basalt::core::exp_flag("router_v3", 0) != 0); }
     catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
 } else if (native_router_supported(g.n_expert, k) && g.norm_topk) {
     try { native_router(b.logits, b.ids, b.weights, (int) g.n_expert, (int) k, stream); }

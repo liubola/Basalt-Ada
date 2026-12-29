@@ -55,10 +55,12 @@ inline constexpr int kRouterGemvPlanMax = 512;
 /// before the call; the kernel leaves it zero.  Wider windows (n_tok * k over kRouterGemvPlanMax with a plan) take
 /// the two-launch path.
 bool native_router_gemv_supported(int64_t n_in, int64_t n_expert, int64_t k);
+/// `v3` (--exp router_v3=1): the single-row (n_tok == 1, 256 experts) launch uses router_gemv_route1 (same logits,
+/// picks, weights, plan and tally, bit for bit); other shapes take the default kernel whatever v3 says.
 void native_router_gemv(const float* x, int64_t ldx, const uint16_t* w, float* logits, int64_t ldy,
                         const uint16_t* w1, float* y1, int32_t* ids, float* weights, uint16_t* xh,
                         int n_tok, int64_t n_in, int n_expert, int k, bool norm, const ResidentPlanArgs* plan,
-                        unsigned* ctr, void* stream);
+                        unsigned* ctr, void* stream, bool v3 = false);
 /// Residency-biased routing (opt-in, changes the output): n_tok rows as native_router_multi, except that an
 /// expert a GPU holds (any table of `held` has a slot for it) is picked as if its probability were exp(lambda) times
 /// larger. Only the selection is biased: the weights are the router's own probabilities of the picked experts,
