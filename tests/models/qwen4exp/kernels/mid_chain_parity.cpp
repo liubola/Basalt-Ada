@@ -92,7 +92,7 @@ struct Layer {
     std::vector<uint8_t> hq, hz, ho;   // host copies (CPU reference)
 };
 struct Bufs {
-    float *R0, *R, *boM, *injB0, *injA, *injB, *mixed1, *mixed2, *lo, *rs, *xn, *qkv, *z, *hh, *gate, *beta, *yrec, *bo2, *logits, *wts;
+    float *R0, *R, *boM, *injB0, *injA, *injB, *mixed1, *mixed2, *lo, *rs, *xn, *qkv, *z, *hh, *gate, *beta, *yrec, *bo2, *logits, *wts, *osplit;
     uint8_t *xq1, *xq2, *yq;
     int32_t* ids;
 };
@@ -119,6 +119,7 @@ static int a3b_parity() {
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
     float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
     float *yrec = zf((size_t) TM * ZV), *bo = zf((size_t) TM * NO), *x = upload(randn((size_t) TM * N, 1.f, rng));
+    float* osplit = zf((size_t) TM * ZV);   // sm_80: the split recurrence's raw output
     const size_t yqb = (size_t) TM * (ZV / 32) * 36;
     uint8_t* xq = upload(std::vector<uint8_t>((size_t) TM * (N / 32) * 36));
     uint8_t* yq = upload(std::vector<uint8_t>(yqb));
@@ -229,7 +230,16 @@ static int a3b_parity() {
                 {
                     K::PdlScope ps(false);
                     K::dense_tc_pair(l.ty, l.wq, qkv, NQ, l.ty, l.wz, z, NZ, xq, N, T, s);
+#if BASALT_CUDA_CC >= 90
                     K::dec_gdn_rec(l.rec, T, s);
+#else
+                    {   // sm_80: the recurrence split (fp32 out) + the gated norm with the q8_1
+                        K::DecRecArgs r = l.rec;
+                        r.o = osplit;
+                        K::dec_gdn_rec_split(r, T, s);
+                        K::dec_gdn_rec_norm(r, T, s);
+                    }
+#endif
                     if (out) K::dense_tc(l.ty, l.wo, yq, bo, ZV, NO, T, s);
                 }
                 CK(cudaStreamSynchronize(s));
@@ -240,8 +250,21 @@ static int a3b_parity() {
                     for (size_t k = 0; k < outs.size(); ++k) {
                         if (!out && std::strcmp(outs[k].name, "bo") == 0) continue;
                         size_t d = 0;
-                        for (size_t j = 0; j < ref[k].size(); ++j) d += ref[k][j] != got[k][j];
-                        if (d) { std::printf("  type %d grid %d T=%d %s: %s differs in %zu bytes\n", l.ty, grid, T, what, outs[k].name, d); ++bad; }
+                        float mag = 0.0f, den = 0.0f; int shown = 0;
+                        const float* rp = reinterpret_cast<const float*>(ref[k].data());
+                        const float* gp = reinterpret_cast<const float*>(got[k].data());
+                        for (size_t j = 0; j < ref[k].size(); ++j) {
+                            if (ref[k][j] != got[k][j]) {
+                                ++d;
+                                const size_t f = j >> 2;
+                                const float rv = rp[f], gv = gp[f], mx = std::fabs(rv) > std::fabs(gv) ? std::fabs(rv) : std::fabs(gv);
+                                if (mx > den) den = mx;
+                                const float dd = std::fabs(rv - gv);
+                                if (dd > mag) mag = dd;
+                                if (shown < 3 && dd > 0.0f) { std::printf("    %s[%zu]: ref %.6g got %.6g\n", outs[k].name, f, rv, gv); ++shown; }
+                            }
+                        }
+                        if (d) { std::printf("  type %d grid %d T=%d %s: %s differs in %zu bytes, max abs diff %.4g (max magnitude %.4g)\n", l.ty, grid, T, what, outs[k].name, d, mag, den); ++bad; }
                     }
                 };
                 // two consecutive launches: the first zeroes both counter sets and uses one, the second uses the other
@@ -327,8 +350,8 @@ static int a3b_parity() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-#if BASALT_CUDA_CC < 90
-    std::printf("mid_chain_parity: requires sm_90+ TMA; skipped\n");
+#if BASALT_CUDA_CC < 80
+    std::printf("mid_chain_parity: requires sm_80+ (sm_89 runs the cp.async staging); skipped\n");
     return 77;
 #endif
     for (int i = 1; i < argc; ++i)
@@ -359,6 +382,7 @@ int main(int argc, char** argv) {
     b.mixed1 = zf((size_t) TM * N); b.mixed2 = zf((size_t) TM * N); b.lo = zf((size_t) TM * LR); b.rs = zf(TM * HC); b.xn = zf((size_t) TM * D);
     b.qkv = zf((size_t) TM * C); b.z = zf((size_t) TM * ZV); b.hh = zf((size_t) TM * C); b.gate = zf((size_t) TM * HV); b.beta = zf((size_t) TM * HV);
     b.yrec = zf((size_t) TM * ZV); b.bo2 = zf((size_t) TM * N); b.logits = zf((size_t) TM * NE); b.wts = zf((size_t) TM * KT);
+    b.osplit = zf((size_t) TM * ZV);   // sm_80: the split recurrence's raw output (the mid chain keeps its oc in registers)
     b.xq1 = upload(std::vector<uint8_t>(XQ_BYTES)); b.xq2 = upload(std::vector<uint8_t>((size_t) TM * (N / 32) * 36));
     b.yq = upload(std::vector<uint8_t>(XQ_BYTES));
     CK(cudaMalloc(&b.ids, (size_t) TM * KT * 4));
@@ -461,7 +485,16 @@ int main(int argc, char** argv) {
             }
         } else {
             K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, s);
+#if BASALT_CUDA_CC >= 90
             K::dec_gdn_rec(ra, T, s);
+#else
+            {
+                K::DecRecArgs r = ra;
+                r.o = b.osplit;
+                K::dec_gdn_rec_split(r, T, s);
+                K::dec_gdn_rec_norm(r, T, s);
+            }
+#endif
             out_proj(w, ra.yq, T, s);
         }
         K::hc_fused_read(hcargs(1, T), s);
@@ -739,7 +772,16 @@ int main(int argc, char** argv) {
                 if (m == kOld) {
                     K::DecRecArgs ra = w.rec; ra.yq = b.xq1;
                     K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, st);
+#if BASALT_CUDA_CC >= 90
                     K::dec_gdn_rec(ra, T, st);
+#else
+                    {
+                        K::DecRecArgs r = ra;
+                        r.o = b.osplit;
+                        K::dec_gdn_rec_split(r, T, st);
+                        K::dec_gdn_rec_norm(r, T, st);
+                    }
+#endif
                     K::dense_tc(w.to, w.wo, b.xq1, b.bo2, NO_IN, 2560, T, st);
                 } else if (m == kOldPair) {
                     K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, st);

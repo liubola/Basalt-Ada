@@ -106,7 +106,16 @@ int a3b_bench(int ty, int tq) {
                     K::dense_tc_pair(tq, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
                 } else if (m == kUnfused) {
                     K::dense_tc_pair(tq, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
+#if BASALT_CUDA_CC >= 90
                     K::dec_gdn_rec(ls[i].rec, T, s);
+#else
+                    {   // sm_80: the recurrence split (fp32 out) + the gated norm with the q8_1
+                        K::DecRecArgs r = ls[i].rec;
+                        r.o = yrec;
+                        K::dec_gdn_rec_split(r, T, s);
+                        K::dec_gdn_rec_norm(r, T, s);
+                    }
+#endif
                     K::dense_tc(ty, ls[i].wo, yq, bo, ZV, NO, T, s);
                 } else {
                     K::dense_tc(ty, ls[i].wcat, xq, ycat, N, NQ + NZ, T, s);

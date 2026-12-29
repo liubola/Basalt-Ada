@@ -148,7 +148,7 @@ __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned by
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
 #endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ unsigned ldca32(const void* p) { unsigned v; asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(v) : "l"(p)); return v; }
 __device__ __forceinline__ unsigned short ldca16(const void* p) { unsigned short v; asm volatile("ld.global.ca.u16 %0,[%1];" : "=h"(v) : "l"(p)); return v; }
 // pair_xfrag with L1-cached loads (L1 invalidated by the acquire): the replicas are written in this kernel (the nc path is only for kernel-constant data)
