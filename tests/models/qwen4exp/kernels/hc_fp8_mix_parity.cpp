@@ -387,5 +387,160 @@ int main() {
         cudaFree(wTap);
         for (float* p : {wR, wB, wP, wC, wS, wI, wRo, wMix, wIo}) cudaFree(p);
     }
+    // post_combine_v2: the fused-q8 stream read (T=1) against the current chain, bitwise, and its timing.
+    {
+        constexpr size_t kXqRow = (size_t) (H / 32) * 36;
+        float *pR = nullptr, *pM = nullptr, *pI = nullptr;
+        uint8_t *pXq = nullptr, *pXqRef = nullptr;
+        uint16_t* pTap = nullptr;
+        cudaStream_t pst = nullptr;
+        cudaStreamCreateWithFlags(&pst, cudaStreamNonBlocking);
+        cudaMalloc(&pR, (size_t) KT * 4);
+        cudaMalloc(&pM, (size_t) H * 4);
+        cudaMalloc(&pI, (size_t) S * 4);
+        cudaMalloc(&pXq, kXqRow);
+        cudaMalloc(&pXqRef, kXqRow);
+        cudaMalloc(&pTap, (size_t) 5 * H * 2);
+        auto make = [&](int mode, bool inject, bool fused, float* Rout) {
+            K::HcFusedArgs a;
+            a.T = 1; a.n_embd = H;
+            a.R = d_R; a.R_out = Rout;
+            a.apply = mode != 0;
+            a.bo_prev = mode == 1 ? d_bo : nullptr;
+            a.c_parts = mode == 2 ? d_parts : nullptr;
+            a.c_w = mode == 2 ? d_cw : nullptr;
+            a.c_shared = mode == 2 ? d_sh : nullptr;
+            a.c_k = mode == 2 ? CK : 0;
+            a.inj_prev = mode != 0 ? d_inj : nullptr;
+            a.w_norm = d_gain; a.w_down = w_down; a.w_up = w_up;
+            a.w_inject = inject ? d_wi : nullptr;
+            a.inject_out = inject ? pI : nullptr;
+            a.mixed = pM;
+            a.xq = pXq;
+            a.tap_bf16 = pTap; a.tap_ld = 5 * H;
+            a.post_combine_v2 = fused;
+            return a;
+        };
+        int pbad = 0;
+        for (int mode = 0; mode < 3; ++mode)
+            for (int inject = 0; inject < 2; ++inject) {
+                std::vector<float> oR(KT), oM(H), oI(S), nR(KT), nM(H), nI(S);
+                std::vector<uint8_t> oXq(kXqRow), nXq(kXqRow), refXq(kXqRow);
+                std::vector<uint16_t> oTap((size_t) 5 * H), nTap((size_t) 5 * H);
+                cudaMemset(pR, 0, (size_t) KT * 4);
+                cudaMemset(pM, 0, (size_t) H * 4);
+                cudaMemset(pI, 0, (size_t) S * 4);
+                cudaMemset(pXq, 0x5a, kXqRow);
+                cudaMemset(pTap, 0xbe, (size_t) 5 * H * 2);
+                cudaDeviceSynchronize();
+                K::HcFusedArgs a = make(mode, inject != 0, false, pR);
+                if (!K::hc_fp8_mix_read(a, pst)) return 1;
+                if (cudaStreamSynchronize(pst) != cudaSuccess) return 1;
+                cudaMemcpy(oR.data(), pR, oR.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(oM.data(), pM, oM.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(oI.data(), pI, oI.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(oXq.data(), pXq, kXqRow, cudaMemcpyDeviceToHost);
+                cudaMemcpy(oTap.data(), pTap, oTap.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemset(pR, 0x11, (size_t) KT * 4);
+                cudaMemset(pM, 0x22, (size_t) H * 4);
+                cudaMemset(pI, 0x33, (size_t) S * 4);
+                cudaMemset(pXq, 0x5a, kXqRow);
+                cudaMemset(pTap, 0xbe, (size_t) 5 * H * 2);
+                cudaDeviceSynchronize();
+                a = make(mode, inject != 0, true, pR);
+                if (!K::hc_fp8_mix_read(a, pst)) return 1;
+                if (cudaStreamSynchronize(pst) != cudaSuccess) return 1;
+                cudaMemcpy(nR.data(), pR, nR.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(nM.data(), pM, nM.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(nI.data(), pI, nI.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(nXq.data(), pXq, kXqRow, cudaMemcpyDeviceToHost);
+                cudaMemcpy(nTap.data(), pTap, nTap.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemset(pXqRef, 0xa5, kXqRow);
+                K::native_quantize_q8_1(pM, pXqRef, H, 1, pst);
+                cudaStreamSynchronize(pst);
+                cudaMemcpy(refXq.data(), pXqRef, kXqRow, cudaMemcpyDeviceToHost);
+                pbad += std::memcmp(oR.data(), nR.data(), oR.size() * 4) != 0;
+                pbad += std::memcmp(oM.data(), nM.data(), oM.size() * 4) != 0;
+                if (inject) pbad += std::memcmp(oI.data(), nI.data(), oI.size() * 4) != 0;
+                pbad += std::memcmp(oXq.data(), nXq.data(), kXqRow) != 0;
+                pbad += std::memcmp(refXq.data(), nXq.data(), kXqRow) != 0;
+                pbad += std::memcmp(oTap.data(), nTap.data(), oTap.size() * 2) != 0;
+            }
+        {
+            // in-place R (the engine's decode path)
+            std::vector<float> Rin2 = floats((size_t) KT, 1.f), oR(KT), nR(KT);
+            cudaMemcpy(d_R, Rin2.data(), Rin2.size() * 4, cudaMemcpyHostToDevice);
+            cudaDeviceSynchronize();
+            K::HcFusedArgs a = make(1, true, false, d_R);
+            if (!K::hc_fp8_mix_read(a, pst)) return 1;
+            cudaStreamSynchronize(pst);
+            cudaMemcpy(oR.data(), d_R, oR.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(d_R, Rin2.data(), Rin2.size() * 4, cudaMemcpyHostToDevice);
+            cudaDeviceSynchronize();
+            a = make(1, true, true, d_R);
+            if (!K::hc_fp8_mix_read(a, pst)) return 1;
+            cudaStreamSynchronize(pst);
+            cudaMemcpy(nR.data(), d_R, nR.size() * 4, cudaMemcpyDeviceToHost);
+            pbad += std::memcmp(oR.data(), nR.data(), oR.size() * 4) != 0;
+        }
+        std::printf("hc_fp8_mix_parity: post_combine_v2 T=1 vs current chain: %d mismatches (must be 0)\n", pbad);
+        bad += pbad;
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        auto bench = [&](bool fused) {
+            K::HcFusedArgs a = make(1, true, fused, pR);
+            for (int i = 0; i < 50; ++i) K::hc_fp8_mix_read(a, pst);
+            cudaStreamSynchronize(pst);
+            float best = 1e9f;
+            for (int r = 0; r < 5; ++r) {
+                cudaEventRecord(e0, pst);
+                for (int i = 0; i < 200; ++i) K::hc_fp8_mix_read(a, pst);
+                cudaEventRecord(e1, pst);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                if (ms < best) best = ms;
+            }
+            return best * 1000.0f / 200.0f;
+        };
+        auto graphtime = [&](bool fused, int iters) {
+            K::HcFusedArgs a = make(1, true, fused, pR);
+            if (iters < 0) a.xq = nullptr;
+            cudaGraph_t gr = nullptr;
+            cudaStreamBeginCapture(pst, cudaStreamCaptureModeThreadLocal);
+            for (int i = 0; i < 50; ++i)
+                if (!K::hc_fp8_mix_read(a, pst)) std::exit(1);
+            cudaStreamEndCapture(pst, &gr);
+            cudaGraphExec_t ge = nullptr;
+            if (cudaGraphInstantiate(&ge, gr, 0) != cudaSuccess) {
+                cudaGetLastError();
+                return -1.0f;
+            }
+            cudaGraphLaunch(ge, pst);
+            cudaStreamSynchronize(pst);
+            cudaEventRecord(e0, pst);
+            for (int r = 0; r < 20; ++r) cudaGraphLaunch(ge, pst);
+            cudaEventRecord(e1, pst);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            cudaGraphDestroy(gr);
+            cudaGraphExecDestroy(ge);
+            return ms * 1000.0f / (20.0f * 50.0f);
+        };
+        const float told = bench(false), tnew = bench(true);
+        const float gold = graphtime(false, 0), gnew = graphtime(true, 0);
+        const float tnoq = graphtime(false, -1);
+        std::printf("hc_fp8_mix_parity: post_combine_v2 stream read T=1: old %.2f us, fused %.2f us (%.2fx)\n", told,
+                    tnew, told / tnew);
+        std::printf("hc_fp8_mix_parity: post_combine_v2 graph T=1: old %.2f us, fused %.2f us (%.2fx), no-xq %.2f us\n",
+                    gold, gnew, gold / gnew, tnoq);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+        cudaStreamDestroy(pst);
+        for (void* p : {(void*) pR, (void*) pM, (void*) pI, (void*) pXq, (void*) pXqRef, (void*) pTap})
+            cudaFree(p);
+    }
     return bad == 0 ? 0 : 1;
 }

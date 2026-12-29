@@ -89,6 +89,8 @@ struct HcFusedArgs {
     /// Optional BF16 tap output ([T][tap_ld], written at offset 0 of each row) fused into the mixed epilogue.
     uint16_t* tap_bf16 = nullptr;
     int64_t tap_ld = 0;
+    /// --exp post_combine_v2: fuse mixed's q8_1 rows into the 2048-wide read's up kernel (stream route, T=1)
+    bool post_combine_v2 = false;
 };
 
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and

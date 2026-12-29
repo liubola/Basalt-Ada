@@ -4,6 +4,7 @@
 #pragma once
 
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+#include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/l2_hints.cuh"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
@@ -160,6 +161,7 @@ struct UpOutput {
     std::int64_t tap_ld;
     int columns;
     int hints = 0;           // --exp l2hints: 2+ reads the FP8 weights with L2 evict_first
+    Q81Fm* xq = nullptr;     // optional q8_1 rows, [m][H/32] (post_combine_v2 fused output)
 };
 
 // Store adjacent FP32 sigmoid values in 8-feature groups. Rotate the shared-memory bank groups by feature block so MMA

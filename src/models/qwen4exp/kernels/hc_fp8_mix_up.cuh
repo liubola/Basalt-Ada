@@ -169,6 +169,123 @@ __global__ __launch_bounds__(GroupedUpSchedule<Sg, Tokens, BlockRows>::kThreads,
     A8UpEpilogue<>::template finish<S, true>(output, shared, sum, row_begin, 0, load);
 }
 
+// post_combine_v2 (atomic last-of-four): the Rows=32 up kernel's tiling, writing mixed and letting the fourth
+// CTA of each 32-feature q8_1 block quantize it from L2 (native_quantize_q8_1's bits).
+__device__ unsigned p2_q8_counters[64];
+
+template <class Sg>
+__global__ __launch_bounds__(GroupedUpSchedule<Sg, 16>::kThreads, 2) void grouped_up_stream_atomic_kernel(
+    const std::uint8_t* input, const float* input_scales, const std::uint8_t* weights, const Bf* weight_scales,
+    UpOutput output, const float* latent, const float* staged, float* updated) {
+    using S = GroupedUpSchedule<Sg, 16>;
+    constexpr int Rows = S::kBlockRows, Group = Sg::kUpGroup, Groups = Sg::kRank / Group;
+    constexpr int Threads = S::kThreads;
+    static_assert(Sg::kRank % Group == 0 && Groups == 1 && 2 * Threads == Sg::kRank && Rows == 32);
+    static_assert(A8UpEpilogue<>::template kSharedBytes<S> <= S::kScaleOffset);
+    (void) input;
+    (void) input_scales;
+    auto* shared = shared_storage<S::kSharedBytes>();
+    auto* x = shared;
+    auto* w = x + S::kStages * 16 * Group;
+    auto* scales = reinterpret_cast<float*>(shared + S::kScaleOffset);
+    auto* row_scales = reinterpret_cast<Bf*>(shared + S::kWeightScaleOffset);
+    auto* normalized = reinterpret_cast<Bf*>(shared + S::kNormalizedOffset);
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int row_begin = blockIdx.x * Rows;
+    const uint64_t l2pol = l2_first_policy();
+#pragma unroll
+    for (int i = 0; i < Rows * (Group / 16) / Threads; ++i) {
+        const int row = tid / (Group / 16) + i * Threads / (Group / 16);
+        const int k = tid % (Group / 16) * 16;
+        const int parent = row / (Rows / 4) * Sg::kWidth + row_begin / 4 + row % (Rows / 4);
+        void* wd = w + row * Group + fp8_mma_shared_byte<S>(row, k);
+        const void* wsrc = weights + parent * Sg::kRank + k;
+        if (output.hints >= 2) l2_cp_async16(smem_addr(wd), wsrc, l2pol);
+        else cp_async<16, Cache::cg>(wd, wsrc);
+    }
+    cp_commit();
+    if (threadIdx.x == 0) trigger_dependents();
+    wait_for_dependencies();
+    if (tid < Sg::kStreams)
+        cp_async<16, Cache::ca>(row_scales + tid * (Rows / Sg::kStreams),
+                                weight_scales + tid * Sg::kWidth + row_begin / Sg::kStreams);
+    if (tid < 16 * Sg::kStreams) {
+        const int token = tid / Sg::kStreams, stream = tid % Sg::kStreams;
+        const bool valid = token < output.columns;
+        cp_async_zfill<16, Cache::ca>(
+            normalized + A8UpEpilogue<>::template at<16>(stream * (Rows / Sg::kStreams), token),
+            output.z + std::int64_t(valid ? token : 0) * Sg::kTotal + stream * Sg::kWidth + row_begin / Sg::kStreams,
+            valid ? 16 : 0);
+    }
+    cp_commit();
+    {
+        __shared__ float maxima[Threads / 32];
+        for (int t = 0; t < output.columns; ++t) {
+            const float v0 = latent[t * Sg::kRank + tid], v1 = latent[t * Sg::kRank + Threads + tid];
+            const float m = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
+            if (lane == 0) maxima[warp] = m;
+            __syncthreads();
+            float maximum = maxima[0];
+#pragma unroll
+            for (int i = 1; i < Threads / 32; ++i) maximum = fmaxf(maximum, maxima[i]);
+            const float scale = maximum > 0 ? maximum / 448.F : 0.F;
+            const float inverse = scale > 0 ? 1.F / scale : 0.F;
+            x[t * Group + fp8_mma_shared_byte<S>(t, tid)] =
+                __nv_cvt_float_to_fp8(v0 * inverse, __NV_SATFINITE, __NV_E4M3);
+            x[t * Group + fp8_mma_shared_byte<S>(t, Threads + tid)] =
+                __nv_cvt_float_to_fp8(v1 * inverse, __NV_SATFINITE, __NV_E4M3);
+            if (tid == 0) scales[t] = scale;
+            __syncthreads();
+        }
+        if (staged != nullptr && tid < 32 * output.columns) {
+            const int t = tid / 32, stream = tid % 32 / 8, f = tid % 8;
+            const std::int64_t at = std::int64_t(t) * Sg::kTotal + stream * Sg::kWidth + row_begin / Sg::kStreams + f;
+            updated[at] = staged[at];
+        }
+    }
+    cp_wait<0>();
+    __syncthreads();
+    float sum[S::kMmaTokens][S::kMmaRows][4]{};
+    {
+        float value[S::kMmaTokens][S::kMmaRows][4]{};
+        fp8_mma_compute_stage<S>(x, w, value, warp, lane);
+#pragma unroll
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+            const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+            const float s0 = scales[token];
+            const float s1 = scales[token + 8];
+#pragma unroll
+            for (int mr = 0; mr < S::kMmaRows; ++mr) {
+                sum[mt][mr][0] = fmaf(value[mt][mr][0], s0, sum[mt][mr][0]);
+                sum[mt][mr][1] = fmaf(value[mt][mr][1], s0, sum[mt][mr][1]);
+                sum[mt][mr][2] = fmaf(value[mt][mr][2], s1, sum[mt][mr][2]);
+                sum[mt][mr][3] = fmaf(value[mt][mr][3], s1, sum[mt][mr][3]);
+            }
+        }
+    }
+    __syncthreads();
+    const auto load = [&](int row, int token, int) {
+        const auto z = load_vec<Pair>(normalized + A8UpEpilogue<>::template at<16>(row, token));
+        return typename A8UpEpilogue<>::GateInput{__bfloat1622float2(z),
+                                                  __bfloat1622float2(*reinterpret_cast<const Pair*>(row_scales + row))};
+    };
+    A8UpEpilogue<>::template finish<S, true>(output, shared, sum, row_begin, 0, load);
+    __syncthreads();
+    __shared__ int last_four;
+    if (tid == 0) {
+        __threadfence();
+        last_four = atomicAdd(&p2_q8_counters[blockIdx.x >> 2], 1u) == 3u;
+    }
+    __syncthreads();
+    if (last_four && warp == 0 && output.columns == 1) {
+        __threadfence();
+        const int blk = blockIdx.x >> 2;
+        const float mv = __ldcg(&output.x[blk * 32 + lane]);
+        if (output.xq != nullptr) q8_1_store_fm(mv, output.xq, (std::size_t) blk, lane);
+        if (lane == 0) p2_q8_counters[blk] = 0;
+    }
+}
+
 // Weight-cached wide up kernel for m > 80: stages w_up (32 x 256 = 8 KiB) and its 32 BF16 row scales once into SMEM
 // before wait_for_dependencies(), then sweeps Chunks sub-tiles of 16 tokens in ~15.1 KiB SMEM.
 // Executes the exact GroupedUpSchedule<Sg, 16> MMA and A8UpEpilogue arithmetic bit for bit.

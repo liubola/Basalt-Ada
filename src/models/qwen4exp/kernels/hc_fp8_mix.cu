@@ -138,8 +138,10 @@ struct Read {
     const Bf* inject;    // [4][4H] or null
     float* inject_out;   // [m][4] raw dots
     float* mixed;        // [m][H]
+    Q81Fm* xq;           // optional q8_1 rows, [m][H/32]
     std::uint16_t* tap_bf16;
     std::int64_t tap_ld;
+    bool fused_q8;       // post_combine_v2: write xq inside the up kernel
 };
 
 // whether the stream route stages R' for the up kernel to copy to R_out
@@ -178,12 +180,30 @@ void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, 
     const bool stage = stream_stages(r, mode);
     const float* values = s.partials;
     using Sg = Segment<16, 16>;
+    const float* staged = stage ? s.staged : nullptr;
     using S = GroupedUpSchedule<Sg, 16>;
+    if (r.fused_q8 && r.xq != nullptr && m == 1) {
+        constexpr auto kernel = grouped_up_stream_atomic_kernel<Sg>;
+        const int bytes = prepare_shared<S::kSharedBytes, kernel>();
+        const dim3 grid(G::kTotal / S::kBlockRows);
+        UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m, r.in.hints};
+        output.xq = r.xq;
+        if (plain)
+            kernel<<<grid, S::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr,
+                                                         r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output,
+                                                         values, staged, r.in.R_out);
+        else
+            FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(S::kThreads), std::size_t(bytes), stream}, kernel,
+                                                (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
+                                                reinterpret_cast<const Bf*>(r.up.scales), output, values, staged,
+                                                r.in.R_out));
+        FP8_TMA_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
     const int bytes = prepare_shared<S::kSharedBytes, kernel>();
     const dim3 grid(G::kTotal / S::kBlockRows);
     const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m, r.in.hints};
-    const float* staged = stage ? s.staged : nullptr;
     if (plain)
         kernel<<<grid, S::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
                                                      reinterpret_cast<const Bf*>(r.up.scales), output, values, staged,
@@ -299,8 +319,10 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
     r.inject = reinterpret_cast<const Bf*>(a.w_inject);
     r.inject_out = a.w_inject != nullptr ? a.inject_out : nullptr;
     r.mixed = a.mixed;
+    r.xq = static_cast<Q81Fm*>(a.xq);
     r.tap_bf16 = a.tap_bf16;
     r.tap_ld = a.tap_ld;
+    r.fused_q8 = a.post_combine_v2;
     mode = !a.apply ? Mode::None : a.c_parts != nullptr ? Mode::Parts : Mode::Block;
     return true;
 }
@@ -330,7 +352,8 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     else
         launch_encoded(r, mode, s, stream, true);
     if (a.tap_bf16 != nullptr) copy_2d_f32_to_bf16(a.tap_bf16, a.tap_ld, a.mixed, a.n_embd, a.T, stream);
-    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    if (a.xq != nullptr && !(r.fused_q8 && a.T <= kStreamColumns))
+        native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }
@@ -342,6 +365,8 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
     Read r{};
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
+    r.xq = nullptr;
+    r.fused_q8 = false;
     const Scratch s = scratch();
     if (route == Route::Stream)
         launch_stream(r, mode, s, stream);
@@ -356,6 +381,8 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
     Read r{};
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
+    r.xq = nullptr;
+    r.fused_q8 = false;
     const Scratch s = scratch_at(0);
     if (up)
         launch_stream_up(r, mode, s, stream, true);

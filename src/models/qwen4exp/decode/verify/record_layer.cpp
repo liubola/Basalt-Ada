@@ -143,8 +143,10 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         fused_gr_read_multi(fa.data(), n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (step * kProfPer + (half == 0 ? 27 : 30)));
     };
+    const bool post_combine_v2 = basalt::core::exp_flag("post_combine_v2", 0) != 0;
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
+        h.post_combine_v2 = post_combine_v2;
         h.n_embd = (int) N;
         h.T = n; h.R = Rt(0); h.R_out = Rt(0); h.apply = apply;
         h.bo_prev = v_.bo_; h.inj_prev = inj_prev;
@@ -337,11 +339,15 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
     // the ffn read writes the shared expert's q8_1 rows with its mixed rows
     const bool sh_rows = dec_hc && read_q8 && !router_hc && !g.dense() && N == 2048 && hc_fp8_mix_has(wd[1]->data);
+    // post_combine_v2: with the shared expert on its own stream, its q8_1 rows are quantized there (behind the fork),
+    // taking that kernel off this stream's critical path; the read's up kernel stays the current one.
+    const bool p2_side_sh = post_combine_v2 && n == 1 && sh_rows && sh_fork;
+    const bool read_sh_rows = sh_rows && !p2_side_sh;
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc) {
             HcFusedArgs h = hc_args(1, true, v_.inj_, v_.inj2_);
-            if (sh_rows) h.xq = sh_fork ? v_.sh_xq_ : v_.xq_;
+            if (read_sh_rows) h.xq = sh_fork ? v_.sh_xq_ : v_.xq_;
             // the router's launch follows (PDL, its blocks wait for the read): its blocks start with the read
             if (pdl && !router_hc && router_multi && !g.dense()) h.next_early = true;
             if (router_hc) {
@@ -632,7 +638,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             else
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.ffn_width(), sh_stream,
-                                    sh_pair && sh_fork && !sh_gate_late ? (void*) v_.ev_rg_ : nullptr, sh_rows,
+                                    sh_pair && sh_fork && !sh_gate_late ? (void*) v_.ev_rg_ : nullptr, read_sh_rows,
                                     !sh_gate_late);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
