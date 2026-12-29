@@ -309,7 +309,7 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,
-                                                                float* __restrict__ out, int l2_hints) {
+                                                                float* __restrict__ out) {
     extern __shared__ __align__(16) float bsm[];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
@@ -346,16 +346,12 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
     constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
     float4 pf[PF];
-    const uint64_t l2pol = l2_first_policy();
     auto load = [&](int64_t b0) {
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
             const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            if (b0 + row < hi)
-                pf[i] = l2_hints >= 2 ? l2_ld_f4_first(pooled + (b0 + row) * ps + c, l2pol)
-                                      : __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c));
-            else
-                pf[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
+                                  : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
     auto store = [&](int buf) {
