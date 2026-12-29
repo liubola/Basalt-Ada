@@ -9,6 +9,7 @@
 #include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/draft_cum.hpp"
@@ -259,12 +260,13 @@ void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int
         basalt::log::error("basalt", "gdn_step_norm_seg: invalid arguments");
         std::exit(1);
     }
+    const int l2h = l2_hints_get();
     if (silu)
         launch_pdl(gdn_step_norm_seg_kernel<true>, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
-                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
+                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, l2h);
     else
         launch_pdl(gdn_step_norm_seg_kernel<false>, dim3((unsigned) h_v, (unsigned) n_rows), dim3(S, RG), 0, (cudaStream_t) stream,
-                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v);
+                   rows, state_off, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, l2h);
     check("gdn_step_norm_seg");
 }
 
@@ -275,9 +277,11 @@ static void commit_layers_seg_impl(const GdnCommitSeg& a, int conv_blocks, int b
 
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0 || a.n_rows <= 0) return;
+    GdnCommitSeg ah = a;
+    ah.l2_hints = l2_hints_get();
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
-    if (std::min(max_n, kSegMaxT) <= kGlueMaxT) commit_layers_seg_impl<kGlueMaxT>(a, conv_blocks, blocks, stream);
-    else commit_layers_seg_impl<kSegMaxT>(a, conv_blocks, blocks, stream);
+    if (std::min(max_n, kSegMaxT) <= kGlueMaxT) commit_layers_seg_impl<kGlueMaxT>(ah, conv_blocks, blocks, stream);
+    else commit_layers_seg_impl<kSegMaxT>(ah, conv_blocks, blocks, stream);
     check("gdn_commit_layers_seg");
 }
 
@@ -314,11 +318,13 @@ void gdn_conv_commit_solo(float* state, const float* qkv, int n_layers, int C, s
 
 void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
+    GdnCommitLayers ah = a;
+    ah.l2_hints = l2_hints_get();
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const int m = std::min(max_n, kVerifySegMaxT);
-    if (m <= 8) commit_layers_dyn_impl<8>(a, ctl, conv_blocks, blocks, stream);
-    else if (m <= kSegMaxT) commit_layers_dyn_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream);
-    else commit_layers_dyn_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream);
+    if (m <= 8) commit_layers_dyn_impl<8>(ah, ctl, conv_blocks, blocks, stream);
+    else if (m <= kSegMaxT) commit_layers_dyn_impl<kSegMaxT>(ah, ctl, conv_blocks, blocks, stream);
+    else commit_layers_dyn_impl<kVerifySegMaxT>(ah, ctl, conv_blocks, blocks, stream);
     check("gdn_commit_layers_dyn");
 }
 
@@ -330,11 +336,13 @@ static void commit_finish_impl(const GdnCommitLayers& a, CommitCtl* ctl, int con
 
 void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
+    GdnCommitLayers ah = a;
+    ah.l2_hints = l2_hints_get();
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const int m = std::min(max_n, kVerifySegMaxT);
-    if (m <= 8) commit_finish_impl<8>(a, ctl, conv_blocks, blocks, stream);
-    else if (m <= kSegMaxT) commit_finish_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream);
-    else commit_finish_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream);
+    if (m <= 8) commit_finish_impl<8>(ah, ctl, conv_blocks, blocks, stream);
+    else if (m <= kSegMaxT) commit_finish_impl<kSegMaxT>(ah, ctl, conv_blocks, blocks, stream);
+    else commit_finish_impl<kVerifySegMaxT>(ah, ctl, conv_blocks, blocks, stream);
     check("gdn_commit_finish");
 }
 
@@ -349,11 +357,13 @@ static void commit_lazy_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_
 void gdn_commit_lazy(const GdnCommitLayers& a, CommitCtl* ctl, int must_layers, const uint32_t* stop,
                      uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf, int max_n) {
     if (a.n_layers <= 0) return;
+    GdnCommitLayers ah = a;
+    ah.l2_hints = l2_hints_get();
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const int m = std::min(max_n, kVerifySegMaxT);
-    if (m <= 8) commit_lazy_impl<8>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
-    else if (m <= kSegMaxT) commit_lazy_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
-    else commit_lazy_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
+    if (m <= 8) commit_lazy_impl<8>(ah, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
+    else if (m <= kSegMaxT) commit_lazy_impl<kSegMaxT>(ah, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
+    else commit_lazy_impl<kVerifySegMaxT>(ah, ctl, conv_blocks, blocks, stream, must_layers, stop, stop_value, pf);
     check("gdn_commit_lazy");
 }
 
@@ -420,16 +430,17 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         basalt::log::error("basalt", "gdn_step_norm_multi: invalid arguments");
         std::exit(1);
     }
+    const int l2h = l2_hints_get();
     if (n_keep != nullptr && t_out_begin >= n_tok) {
         gdn_step_commit_kernel<<<dim3((unsigned) h_v, 4u), dim3(32, RG), 0, (cudaStream_t) stream>>>(
-            state, h, conv_channels, gate, beta, h_k, h_v, n_keep);
+            state, h, conv_channels, gate, beta, h_k, h_v, n_keep, l2h);
     } else {
         if (silu)
             launch_pdl(gdn_step_norm_multi_kernel<true>, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
-                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, l2h);
         else
             launch_pdl(gdn_step_norm_multi_kernel<false>, dim3((unsigned) h_v), dim3(S, RG), 0, (cudaStream_t) stream,
-                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+                       state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin, l2h);
     }
     check("gdn_step_norm_multi");
 }

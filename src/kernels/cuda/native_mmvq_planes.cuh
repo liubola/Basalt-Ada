@@ -34,6 +34,7 @@
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/ptx_async.cuh"
+#include "basalt/kernels/l2_hints.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/throw.hpp"
 
@@ -80,6 +81,12 @@ __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, ui
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
 __device__ __forceinline__ void qc_copy16(void* dst, const void* src) { ptx::cp_async_ca_16(dst, src); }
+__device__ __forceinline__ void qc_copy16w(void* dst, const void* src, int l2_hints, uint64_t l2pol) {
+    if (l2_hints >= 2)
+        l2_cp_async16(ptx::smem_u32(dst), src, l2pol);
+    else
+        qc_copy16(dst, src);
+}
 __device__ __forceinline__ void qc_copy8(void* dst, const void* src) { ptx::cp_async_ca_8(dst, src); }
 // four 8 x 16-byte matrices of shared memory, lane L naming row L % 8 of matrix L / 8: an m16n8k32 int8 A fragment
 __device__ __forceinline__ void qc_ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
@@ -104,7 +111,8 @@ template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16
 template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
 
 template<int CT, int CG, int RW, int MT, class W>   // W: Q8Planes or Q8PlanesSegs
-__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W ws, SegArgs a, int n_in, int ncols, float softcap) {
+__global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W ws, SegArgs a, int n_in, int ncols, float softcap,
+                                                                             int l2_hints) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NS = kQcStages<CT, CG>, ROWS = 16 * RW, COLS = 8 * CT * CG, SB = kQcStageBytes<CT, CG, RW>, NT = 32 * CG * RW / MT;
     extern __shared__ __align__(128) uint8_t qc_smem[];
@@ -130,6 +138,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
         adst[k] = c * kQcStride + part * 16;
     }
     const half* const ssrc = w.scales + (w.row_scales != nullptr ? 0 : (size_t) (p.row0 + min(row0 + tid, p.n_out - 1)) * nb);
+    const uint64_t l2pol = l2_first_policy();
     const auto request = [&](int st, int slot, bool acts) {
         uint8_t* sm = qc_smem + slot * SB;
         if (acts) {
@@ -141,7 +150,8 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
             for (int k = 0; k < WPC; ++k) {
                 const int i = tid + k * NT;
                 if (8 * ROWS % NT == 0 || i < 8 * ROWS)
-                    qc_copy16(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16, s_wrow[i >> 3] + 128 * st + (i & 7) * 16);
+                    qc_copy16w(sm + COLS * kQcStride + (i >> 3) * kQcStride + (i & 7) * 16,
+                               s_wrow[i >> 3] + 128 * st + (i & 7) * 16, l2_hints, l2pol);
             }
             if (tid < ROWS && w.row_scales == nullptr) qc_copy8(sm + (COLS + ROWS) * kQcStride + tid * 8, ssrc + 4 * st);
         }
@@ -239,7 +249,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
 // up to 3 columns: a warp a row (4 a block), lane group i (4 lanes, 8 bytes of a block each) the block kb0 + i of each
 // 8, so groups i and i + 4 hold chain i % 4's two blocks of the step, added in order by group i
 template<int NC>
-__global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, SegArgs a, int n_in, float softcap) {
+__global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, SegArgs a, int n_in, float softcap, int l2_hints) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
     const int lane = threadIdx.x & 31, gi = lane >> 2, q = lane & 3;
     const int row = p.bx * 4 + int(threadIdx.x >> 5);
@@ -249,6 +259,7 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
     const int2* wc = reinterpret_cast<const int2*>(w.codes + (size_t) r * n_in) + q;
     const half* ws = w.scales + (w.row_scales != nullptr ? 0 : (size_t) r * nb);
     const float wrow = w.row_scales != nullptr ? __ldg(w.row_scales + r) : 0.0f;   // applied to the sum
+    const uint64_t l2pol = l2_first_policy();
     pdl_launch_dependents();
     pdl_wait();
     float acc[NC];
@@ -257,7 +268,14 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
 #pragma unroll 2
     for (int kb0 = 0; kb0 < nb; kb0 += 8) {
         const int kbx = kb0 + gi;
-        const int2 wq = __ldg(wc + 4 * kbx);
+        int2 wq;
+        if (l2_hints >= 2) {
+            const uint2 u = l2_ld_u2_first(wc + 4 * kbx, l2pol);
+            wq.x = (int) u.x;
+            wq.y = (int) u.y;
+        } else {
+            wq = __ldg(wc + 4 * kbx);
+        }
         const float dw = w.row_scales != nullptr ? 1.0f : __half2float(__ldg(ws + kbx));
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
@@ -294,7 +312,8 @@ struct I8Mats {
     int n_out[3];
     int end[3];   // a matrix's last block + 1, cumulative
 };
-__device__ __forceinline__ uint4 i8_stream16(const void* p) {
+__device__ __forceinline__ uint4 i8_stream16(const void* p, int l2_hints, uint64_t l2pol) {
+    if (l2_hints >= 2) return l2_ld_nc_u4_first(p, l2pol);
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
@@ -305,7 +324,7 @@ __device__ __forceinline__ uint4 i8_stream16(const void* p) {
 template<int NC, bool SW = false>
 // x, gate and up are the launch before's outputs: no __restrict__, so none of their loads moves above pdl_wait
 __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const Q81Block* x, int n_in, const float* gate,
-                                                                const float* up) {
+                                                                const float* up, int l2_hints) {
     extern __shared__ Q81Block i8row_xs[];
     const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
     const int lane = threadIdx.x & 31, row = (bx - (k == 0 ? 0 : m.end[k - 1])) * 4 + int(threadIdx.x >> 5);
@@ -313,6 +332,7 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     const bool valid = row < n_out;
     const int r = valid ? row : n_out - 1;
     const uint8_t* wr = reinterpret_cast<const uint8_t*>(m.w[k] + (size_t) r * n_in) + 16 * lane;
+    const uint64_t l2pol = l2_first_policy();
     const int b = lane >> 1, h = lane & 1, src = 2 * (lane & 3);
     float acc[NC];
 #pragma unroll
@@ -322,7 +342,7 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
         uint4 wq[B];
 #pragma unroll
         for (int i = 0; i < B; ++i)
-            if (s0 + i < steps) wq[i] = i8_stream16(wr + (size_t) (s0 + i) * 512);
+            if (s0 + i < steps) wq[i] = i8_stream16(wr + (size_t) (s0 + i) * 512, l2_hints, l2pol);
         if (s0 == 0) {
             pdl_launch_dependents();
             pdl_wait();
@@ -393,7 +413,7 @@ void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int 
         basalt::throw_runtime("native MMVQ: shared-memory opt-in failed");
     constexpr int COLS = 8 * CT * CG;
     launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
-               kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
+               kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap, l2_hints_get());
 }
 
 // past 8 columns: 32 x 16 up to 16, else the blocks of `shape` (launch_q8p_chain's)
@@ -449,9 +469,9 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
     if (gemv && !one) basalt::throw_invalid("native MMVQ: the four-row blocks take one matrix's segments");
     if (gemv) {
         switch (ncols) {
-        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
-        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
-        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
+        case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap, l2_hints_get()); break;
+        case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap, l2_hints_get()); break;
+        default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap, l2_hints_get()); break;
         }
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(ws, a, end, n_in, ncols, s, softcap);

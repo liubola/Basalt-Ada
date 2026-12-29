@@ -184,7 +184,8 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_unrolled_kernel(const float* 
 __device__ __forceinline__ void gdn_step_commit_block(float* __restrict__ state, const float* __restrict__ hbuf,
                                                       int C, const float* __restrict__ gate,
                                                       const float* __restrict__ beta, int h_k, int h_v,
-                                                      const int32_t* __restrict__ n_keep, int head, int cblk) {
+                                                      const int32_t* __restrict__ n_keep, int head, int cblk,
+                                                      int l2_hints = 0) {
     const int n = *n_keep;
     if (n <= 0) return;
     __shared__ float sk[S];
@@ -198,8 +199,14 @@ __device__ __forceinline__ void gdn_step_commit_block(float* __restrict__ state,
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
+    if (l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+        for (int r = 0; r < RPG; ++r) s[r] = l2_ld_f32(base + r * row_stride, l2pol);
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    }
     for (int t = 0; t < n; ++t) {
         const float* ht = hbuf + (size_t) t * C;
         __syncthreads();
@@ -216,8 +223,14 @@ __device__ __forceinline__ void gdn_step_commit_block(float* __restrict__ state,
 #pragma unroll
         for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
     }
+    if (l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        for (int r = 0; r < RPG; ++r) l2_st_f32(base + r * row_stride, s[r], l2pol);
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    }
 }
 
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restrict__ state,
@@ -225,8 +238,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_kernel(float* __restr
                                                                   const float* __restrict__ gate,
                                                                   const float* __restrict__ beta,
                                                                   int h_k, int h_v,
-                                                                  const int32_t* __restrict__ n_keep) {
-    gdn_step_commit_block(state, hbuf, C, gate, beta, h_k, h_v, n_keep, blockIdx.x, blockIdx.y);
+                                                                  const int32_t* __restrict__ n_keep,
+                                                                  int l2_hints) {
+    gdn_step_commit_block(state, hbuf, C, gate, beta, h_k, h_v, n_keep, blockIdx.x, blockIdx.y, l2_hints);
 }
 
 
@@ -543,6 +557,7 @@ __device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
     a.conv_only = s.conv_only != 0 || (s.single_in_place != 0 && r.n == 1);
+    a.l2_hints = s.l2_hints;
     return a;
 }
 
@@ -605,7 +620,7 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
                                                    const float* __restrict__ gate, const float* __restrict__ beta,
                                                    const float* __restrict__ z, const float* __restrict__ gamma,
                                                    float eps, float* __restrict__ y, int h_k, int h_v, int n,
-                                                   bool write, int t_out_begin) {
+                                                   bool write, int t_out_begin, int l2_hints = 0) {
     __shared__ float sk[S], sq[S];
     __shared__ float red[RG][S];
     __shared__ float wsum[S * RG / 32];
@@ -619,8 +634,14 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
     float s[RPG];
     float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
+    if (l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+        for (int r = 0; r < RPG; ++r) s[r] = l2_ld_f32(base + r * row_stride, l2pol);
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    }
     for (int t = 0; t < n; ++t) {
         const float* ht = hbuf + (size_t) t * C;
         const bool need_out = (t >= t_out_begin);
@@ -668,8 +689,14 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
         }
     }
     if (write && n > 0) {
+        if (l2_hints >= 1) {
+            const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            for (int r = 0; r < RPG; ++r) l2_st_f32(base + r * row_stride, s[r], l2pol);
+        } else {
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        }
     }
 }
 
@@ -681,10 +708,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      const float* __restrict__ z,
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
-                                                                     const int32_t* __restrict__ n_keep, int t_out_begin) {
+                                                                     const int32_t* __restrict__ n_keep, int t_out_begin,
+                                                                     int l2_hints) {
     pdl_wait();
     gdn_step_norm_body<SILU>(state, hbuf, C, gate, beta, z, gamma, eps, y, h_k, h_v, n_keep ? *n_keep : T, n_keep != nullptr,
-                       t_out_begin);
+                       t_out_begin, l2_hints);
 }
 
 // the verify form over a segmented window: block row y is a segment's first row; the state is only read
@@ -695,13 +723,14 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_seg_kernel(const SegRow*
                                                                    const float* __restrict__ beta,
                                                                    const float* __restrict__ z,
                                                                    const float* __restrict__ gamma, float eps,
-                                                                   float* __restrict__ y, int h_k, int h_v) {
+                                                                   float* __restrict__ y, int h_k, int h_v, int l2_hints) {
     pdl_wait();
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     const size_t vd = (size_t) S * h_v;
     gdn_step_norm_body<SILU>(r.gdn + state_off, hbuf + (size_t) r.row0 * C, C, gate + (size_t) r.row0 * h_v,
-                       beta + (size_t) r.row0 * h_v, z + r.row0 * vd, gamma, eps, y + r.row0 * vd, h_k, h_v, r.n, false, 0);
+                       beta + (size_t) r.row0 * h_v, z + r.row0 * vd, gamma, eps, y + r.row0 * vd, h_k, h_v, r.n, false, 0,
+                       l2_hints);
 }
 
 }  // namespace

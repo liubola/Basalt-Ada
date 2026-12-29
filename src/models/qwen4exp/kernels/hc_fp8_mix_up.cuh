@@ -43,6 +43,7 @@ __global__ __launch_bounds__(GroupedUpSchedule<Sg, Tokens, BlockRows>::kThreads,
     auto* normalized = reinterpret_cast<Bf*>(shared + S::kNormalizedOffset);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int row_begin = blockIdx.x * Rows;
+    const uint64_t l2pol = l2_first_policy();
     if constexpr (!Latent) {   // blockIdx.y: the window's tile of Tokens columns (a column's products are its own)
         const int c0 = (int) blockIdx.y * Tokens;
         input += (std::size_t) c0 * Sg::kRank;
@@ -58,8 +59,10 @@ __global__ __launch_bounds__(GroupedUpSchedule<Sg, Tokens, BlockRows>::kThreads,
             const int row = tid / (Group / 16) + i * Threads / (Group / 16);
             const int k = tid % (Group / 16) * 16;
             const int parent = row / (Rows / 4) * Sg::kWidth + row_begin / 4 + row % (Rows / 4);
-            cp_async<16, Cache::cg>(w + (slot * Rows + row) * Group + fp8_mma_shared_byte<S>(row, k),
-                                    weights + parent * Sg::kRank + group * Group + k);
+            void* wd = w + (slot * Rows + row) * Group + fp8_mma_shared_byte<S>(row, k);
+            const void* wsrc = weights + parent * Sg::kRank + group * Group + k;
+            if (output.hints >= 2) l2_cp_async16(smem_addr(wd), wsrc, l2pol);
+            else cp_async<16, Cache::cg>(wd, wsrc);
         }
     };
     const auto stage_input = [&](int slot, int group) {
@@ -192,14 +195,17 @@ __global__ __launch_bounds__(128, 4) void grouped_up_wide_kernel(const std::uint
     auto* row_scales = reinterpret_cast<Bf*>(reinterpret_cast<unsigned char*>(scales) + kScaleBytes);
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
     const int row_begin = blockIdx.x * Rows;
+    const uint64_t l2pol = l2_first_policy();
     // Stage constant weights and row scales once before wait_for_dependencies().
 #pragma unroll
     for (int i = 0; i < Rows * (Group / 16) / Threads; ++i) {
         const int row = tid / (Group / 16) + i * Threads / (Group / 16);
         const int k = tid % (Group / 16) * 16;
         const int parent = row / (Rows / 4) * Sg::kWidth + row_begin / 4 + row % (Rows / 4);
-        cp_async<16, Cache::cg>(w + row * Group + fp8_mma_shared_byte<S>(row, k),
-                                weights + parent * Sg::kRank + k);
+        void* wd = w + row * Group + fp8_mma_shared_byte<S>(row, k);
+        const void* wsrc = weights + parent * Sg::kRank + k;
+        if (output.hints >= 2) l2_cp_async16(smem_addr(wd), wsrc, l2pol);
+        else cp_async<16, Cache::cg>(wd, wsrc);
     }
     if (tid < Sg::kStreams)
         cp_async<16, Cache::ca>(row_scales + tid * (Rows / Sg::kStreams),
@@ -222,7 +228,7 @@ __global__ __launch_bounds__(128, 4) void grouped_up_wide_kernel(const std::uint
         const float* const isc = input_scales + (std::size_t) c0;
         UpOutput sub_out{output.z + (std::int64_t) c0 * Sg::kTotal, output.x + (std::int64_t) c0 * Sg::kWidth,
                          output.tap_bf16 != nullptr ? output.tap_bf16 + (std::int64_t) c0 * output.tap_ld : nullptr,
-                         output.tap_ld, cols};
+                         output.tap_ld, cols, output.hints};
         if (ch > 0) __syncthreads();
 #pragma unroll
         for (int i = 0; i < Tokens * (Group / 16) / Threads; ++i) {

@@ -6,6 +6,7 @@
 // geometry; this is the one that runs it.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
@@ -18,9 +19,12 @@ namespace {
 constexpr int W = 256, HEADS = 4, R = 4, WARPS = 8;
 
 // the four heads' relu-summed dot products of a lane's eight dimensions of the key with the query rows `q` (head stride W)
-__device__ __forceinline__ float score_block(const float* key, const float* q, int lane) {
-    const float4 k0 = *reinterpret_cast<const float4*>(key + lane * 4);
-    const float4 k1 = *reinterpret_cast<const float4*>(key + 128 + lane * 4);
+__device__ __forceinline__ float score_block(const float* key, const float* q, int lane, int l2_hints) {
+    const uint64_t l2pol = l2_first_policy();
+    const float4 k0 = l2_hints >= 2 ? l2_ld_f4_first(key + lane * 4, l2pol)
+                                    : *reinterpret_cast<const float4*>(key + lane * 4);
+    const float4 k1 = l2_hints >= 2 ? l2_ld_f4_first(key + 128 + lane * 4, l2pol)
+                                    : *reinterpret_cast<const float4*>(key + 128 + lane * 4);
     float score = 0.0f;
 #pragma unroll
     for (int h = 0; h < HEADS; ++h) {
@@ -39,14 +43,15 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const flo
                                                                        const float* __restrict__ dead,
                                                                        const float* __restrict__ q_idx,
                                                                        const int32_t* __restrict__ steps,
-                                                                       int64_t max_blocks, float* __restrict__ out) {
+                                                                       int64_t max_blocks, float* __restrict__ out,
+                                                                       int l2_hints) {
     const int64_t qi = blockIdx.y;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
     const int64_t b = (int64_t) blockIdx.x * WARPS + (threadIdx.x >> 5);
     if (b > n_bid || b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
-    float score = score_block(b == n_bid ? dead : pooled + b * ps, q_idx + qi * HEADS * W, lane);
+    float score = score_block(b == n_bid ? dead : pooled + b * ps, q_idx + qi * HEADS * W, lane, l2_hints);
     if (lane == 0) {
         if (b == n_bid && n_kv % R != 0) score += 1e9f;
         out[qi * max_blocks + b] = score;
@@ -57,7 +62,8 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_wide_kernel(const flo
 __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSegTable tab,
                                                                            const float* __restrict__ q_idx,
                                                                            const int32_t* __restrict__ steps, int nq,
-                                                                           int64_t max_blocks, float* __restrict__ out) {
+                                                                           int64_t max_blocks, float* __restrict__ out,
+                                                                           int l2_hints) {
     const int qi = blockIdx.y;
     if (qi >= nq) return;
     const int slot = tab.rows[qi].slot;
@@ -68,7 +74,8 @@ __global__ void __launch_bounds__(WARPS * 32) block_scores_seg_wide_kernel(QsaSe
     const int lane = threadIdx.x & 31;
     const int64_t stride = (int64_t) gridDim.x * WARPS;
     for (int64_t b = (int64_t) blockIdx.x * WARPS + (threadIdx.x >> 5); b <= n_bid && b < max_blocks; b += stride) {
-        float score = score_block(b == n_bid ? sl.dead : sl.pooled + b * sl.pooled_stride, q_idx + (size_t) qi * HEADS * W, lane);
+        float score = score_block(b == n_bid ? sl.dead : sl.pooled + b * sl.pooled_stride, q_idx + (size_t) qi * HEADS * W, lane,
+                                  l2_hints);
         if (lane == 0) {
             if (b == n_bid && n_kv % R != 0) score += 1e9f;
             out[(size_t) qi * max_blocks + b] = score;
@@ -87,7 +94,8 @@ void qsa_block_scores_wide(const float* pooled, int64_t pooled_stride, const flo
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + WARPS - 1) / WARPS), (unsigned) nq);
-    block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks, scores);
+    block_scores_wide_kernel<<<grid, WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks, scores,
+                                                                           l2_hints_get());
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_wide: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
@@ -101,7 +109,8 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
     }
     // 256 CTAs wide like the 128-wide kernel: each strides over the query's blocks
     block_scores_seg_wide_kernel<<<dim3(256, (unsigned) nq), WARPS * 32, 0, (cudaStream_t) stream>>>(t, q_idx, steps, (int) nq,
-                                                                                                    max_blocks, scores);
+                                                                                                    max_blocks, scores,
+                                                                                                    l2_hints_get());
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg_wide: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }

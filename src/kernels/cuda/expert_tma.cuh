@@ -180,7 +180,7 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
             if (pw == 0 && lane == 0) {
                 int* hd = reinterpret_cast<int*>(A + C::A_SLOT);
                 hd[0] = gi; hd[1] = e0; hd[2] = n;
-                const uint64_t pol = evict_first_policy();
+                const uint64_t pol = evict_first_policy(P.hints);
                 if constexpr (GU) {
                     constexpr uint32_t half_b = (C::ROWS / 2) * C::RS;
                     const size_t row_off = (size_t) (rblk * C::ROWS / 2) * C::ROWB;
@@ -204,7 +204,7 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                 bar_arrive(full + s);
             }
             // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece), evict-first so streaming experts do not thrash L2
-            const uint64_t pol = evict_first_policy();
+            const uint64_t pol = evict_first_policy(P.hints);
             constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
 #pragma unroll 4
             for (int id = lane + 32 * pw; id < WN; id += 32 * C::PW) {

@@ -140,16 +140,28 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     float s[RPG];
     const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
+    if (a.l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-    for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+        for (int i = 0; i < RPG; ++i) s[i] = l2_ld_f32(base + i * row_stride, l2pol);
+    } else {
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+    }
     if constexpr (FOLD) {
         const GdnFoldSeg f = fold[blockIdx.y];
         if (f.k > 0) {
             __shared__ FoldSmem fs;
             fold_rows(s, f.p + fold_off, min(f.k, kFoldMaxK), a.h_k, a.h_v, qh, gh, col, tid, rg, lane, fs);
             float* sb = const_cast<float*>(base);
+            if (a.l2_hints >= 1) {
+                const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-            for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+                for (int i = 0; i < RPG; ++i) l2_st_f32(sb + i * row_stride, s[i], l2pol);
+            } else {
+#pragma unroll
+                for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+            }
         }
     }
     if (a.early_trigger) pdl_launch_dependents();   // the norm may launch
@@ -244,7 +256,13 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     }
     if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
         float* sb = const_cast<float*>(base);
+        if (a.l2_hints >= 1) {
+            const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-        for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+            for (int i = 0; i < RPG; ++i) l2_st_f32(sb + i * row_stride, s[i], l2pol);
+        } else {
+#pragma unroll
+            for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+        }
     }
 }

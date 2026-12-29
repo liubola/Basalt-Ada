@@ -15,7 +15,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
                                                                         const float* __restrict__ dead,
                                                                         const float* __restrict__ q_idx,
                                                                         const int32_t* __restrict__ steps,
-                                                                        int64_t max_blocks, float* __restrict__ out) {
+                                                                        int64_t max_blocks, float* __restrict__ out,
+                                                                        int l2_hints) {
     const int64_t qi = blockIdx.y;
     const int32_t* st = steps + qi * kStepCount;
     const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
@@ -23,7 +24,8 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
     if (b > n_bid || b >= max_blocks) return;
     const int lane = threadIdx.x & 31;
     const float* key = (b == n_bid) ? dead : pooled + b * ps;
-    const float4 k4 = *reinterpret_cast<const float4*>(key + lane * 4);
+    const float4 k4 = l2_hints >= 2 ? l2_ld_f4_first(key + lane * 4, l2_first_policy())
+                                    : *reinterpret_cast<const float4*>(key + lane * 4);
     const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
     float score = 0.0f;
 #pragma unroll
@@ -166,7 +168,7 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
                                                               const float* __restrict__ q_idx,
                                                               const int32_t* __restrict__ steps, int64_t nq,
                                                               int64_t max_blocks, int64_t reach,
-                                                              float* __restrict__ out) {
+                                                              float* __restrict__ out, int l2_hints) {
     extern __shared__ __align__(16) float sm[];
     float* sQ = sm;                                   // [TC_QT][TC_QS]
     float* sK = sm + TC_QT * TC_QS;                   // [TC_NB][TC_KS]
@@ -194,7 +196,9 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
         for (int i = t; i < TC_NB * IDX_DIM / 4; i += 128) {
             const int r = i / (IDX_DIM / 4), c = i % (IDX_DIM / 4);
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-            if (b0 + r < hi_nbid) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * ps)[c];
+            if (b0 + r < hi_nbid)
+                v = l2_hints >= 2 ? l2_ld_f4_first(pooled + (b0 + r) * ps + c * 4, l2_first_policy())
+                                  : reinterpret_cast<const float4*>(pooled + (b0 + r) * ps)[c];
             *reinterpret_cast<float4*>(sK + r * TC_KS + c * 4) = v;
         }
         __syncthreads();
@@ -305,7 +309,7 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                                                                 const float* __restrict__ q_idx,
                                                                 const int32_t* __restrict__ steps, int64_t nq,
                                                                 int64_t max_blocks, int64_t reach,
-                                                                float* __restrict__ out) {
+                                                                float* __restrict__ out, int l2_hints) {
     extern __shared__ __align__(16) float bsm[];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
@@ -342,12 +346,16 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
     uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
     constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
     float4 pf[PF];
+    const uint64_t l2pol = l2_first_policy();
     auto load = [&](int64_t b0) {
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
             const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
-                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+            if (b0 + row < hi)
+                pf[i] = l2_hints >= 2 ? l2_ld_f4_first(pooled + (b0 + row) * ps + c, l2pol)
+                                      : __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c));
+            else
+                pf[i] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
     auto store = [&](int buf) {

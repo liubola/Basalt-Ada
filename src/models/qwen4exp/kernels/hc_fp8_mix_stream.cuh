@@ -45,12 +45,15 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     __shared__ float sums[Columns][4][8], inverse[Columns][4], maxima[Columns][32], dots[Columns][32], scales[Columns][Parts], inject_parts[Columns][Parts];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = tid / 256, i = tid % 256;
     const int row0 = blockIdx.x * Rows;
+    const uint64_t l2pol = l2_first_policy();
     // the CTA's down rows, before the wait
     for (int c = tid; c < Rows * K / 16; c += 1024) {
         const int g = c / (K / 16), kc = c % (K / 16);   // row, 16-byte chunk of the row
         const int part = kc / (kDownSegmentK / 16), step = kc / 2 % kDownSteps, half = kc % 2;
-        cp_async<16, Cache::cg>(weights + ((part * kDownSteps + step) * Rows + g) * 32 + half * 16,
-                                down_codes + (std::size_t) (row0 + g) * K + kc * 16);
+        void* wd = weights + ((part * kDownSteps + step) * Rows + g) * 32 + half * 16;
+        const void* ws = down_codes + (std::size_t) (row0 + g) * K + kc * 16;
+        if (o.hints >= 2) l2_cp_async16(smem_addr(wd), ws, l2pol);
+        else cp_async<16, Cache::cg>(wd, ws);
     }
     cp_commit();
     const bool injects = Inject && blockIdx.x < 4;

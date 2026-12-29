@@ -182,7 +182,7 @@ void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, 
     constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
     const int bytes = prepare_shared<S::kSharedBytes, kernel>();
     const dim3 grid(G::kTotal / S::kBlockRows);
-    const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m};
+    const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m, r.in.hints};
     const float* staged = stage ? s.staged : nullptr;
     if (plain)
         kernel<<<grid, S::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
@@ -213,12 +213,13 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
     const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
                                  fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
     if (dependent)
-        FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials, m));
+        FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials, m,
+                                            r.in.hints));
     else
-        kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials, m);
+        kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials, m, r.in.hints);
 #else
     (void) dependent;
-    kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes, s.partials, m);
+    kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes, s.partials, m, r.in.hints);
 #endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
@@ -250,7 +251,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
     const int controls = with_segments(m, [&]<class Sg, int, int>() { return down_control_elements<Sg>(m, inject); });
     const std::uint8_t* ucodes = s.codes;
     const float* uscales = s.controls + controls;
-    const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m};
+    const UpOutput output{s.normalized, r.mixed, r.tap_bf16, r.tap_ld, m, r.in.hints};
     // the up product in tiles of 16 columns (or 4x16 weight-cached for m > 16), for every window width the same bits a column
     using Sg = Segment<16, 16>;
     using S = GroupedUpSchedule<Sg, 16>;
@@ -293,7 +294,8 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
         basalt::log::error("basalt", "hc read: invalid read (%d tokens at width %d)", a.T, a.n_embd);
         std::abort();
     }
-    r.in = Inputs{a.R, a.R_out, a.bo_prev, a.c_parts, a.c_w, a.c_shared, a.c_k, a.inj_prev, a.w_norm, a.eps, a.T};
+    r.in = Inputs{a.R, a.R_out, a.bo_prev, a.c_parts, a.c_w, a.c_shared, a.c_k, a.inj_prev, a.w_norm, a.eps, a.T,
+                  l2_hints_get()};
     r.inject = reinterpret_cast<const Bf*>(a.w_inject);
     r.inject_out = a.w_inject != nullptr ? a.inject_out : nullptr;
     r.mixed = a.mixed;

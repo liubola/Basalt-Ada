@@ -7,6 +7,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -131,6 +132,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             if (kv.substr(0, eq) == "dmtp_case") basalt::core::diagnostic_names().exp_case = kv.substr(eq + 1);   // a path, not a number
             else basalt::core::diagnostic_names().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
         }
+        basalt::kernels::l2_hints_set((int) basalt::core::exp_flag("l2hints", 0));
         break;
     }
     default: return false;

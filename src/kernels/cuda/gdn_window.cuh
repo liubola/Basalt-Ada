@@ -11,6 +11,7 @@
 // adds the four warps' butterflies in rank order through distributed shared memory. A warp computes a token's
 // alpha and beta and pushes both to all four ranks before the grid dependency wait.
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -197,8 +198,14 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     float s[RPG];
     const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
+    if (a.l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+        for (int r = 0; r < RPG; ++r) s[r] = l2_ld_f32(base + r * row_stride, l2pol);
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    }
     const float* hist = a.state + (size_t) S * a.h_v * S;
     const int cq = qh * S + tid, ck = qk + qh * S + tid, cv = 2 * qk + gh * S + col;
     const int lcq = hm.lq * S + tid, lck = hm.nkl * S + hm.lq * S + tid, lcv = 2 * hm.nkl * S + head * S + col;
@@ -418,15 +425,27 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     if constexpr (SPLIT) {
         if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
             float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+            if (a.l2_hints >= 1) {
+                const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
+                for (int r = 0; r < RPG; ++r) l2_st_f32(sb + r * row_stride, s[r], l2pol);
+            } else {
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
+            }
         }
     }
     if constexpr (!SPLIT) {
         if (a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
             float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+            if (a.l2_hints >= 1) {
+                const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
+                for (int r = 0; r < RPG; ++r) l2_st_f32(ob + r * row_stride, s[r], l2pol);
+            } else {
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
+            }
             float* oh = a.state_out + (size_t) S * a.h_v * S;
             const auto last3 = [&](const float (&h)[3], const float (&x)[MAXT], int j) {   // of [h | x_0 .. x_{T-1}]
                 const int src = T + j;

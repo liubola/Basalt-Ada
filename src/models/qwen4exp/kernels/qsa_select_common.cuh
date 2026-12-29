@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 
 #include <cuda_runtime.h>
 

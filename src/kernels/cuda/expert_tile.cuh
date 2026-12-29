@@ -23,6 +23,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/ptx_async.cuh"
+#include "basalt/kernels/l2_hints.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 / e4m3x4_f16x2, shared with the v3 prompt attention
 
 #include <cuda_bf16.h>
@@ -60,9 +61,24 @@ struct Cfg {
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return ptx::smem_u32(p); }
 
-__device__ __forceinline__ uint64_t evict_first_policy() { return ptx::evict_first_policy(); }
+__device__ __forceinline__ uint64_t evict_first_policy(int l2_hints) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    (void) l2_hints;
+    return ptx::evict_first_policy();
+#else
+    // sm < 90 builds did not emit the policy before --exp l2hints=2.
+    return l2_hints >= 2 ? l2_first_policy() : 0ull;
+#endif
+}
 // (the 8-byte copy takes no eviction policy: its L2::cache_hint form traps on sm_120)
 __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+    if (pol != 0) {
+        asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2;"
+                     ::"r"(smem_u32(dst)), "l"(src), "l"(pol) : "memory");
+        return;
+    }
+#endif
     (void) pol;
     ptx::cp_async_ca_8_l2_128(dst, src);
 }
@@ -176,6 +192,7 @@ struct Plan {
     const int32_t* n_groups = nullptr;
     const int32_t* dst = nullptr;
     const int32_t* tok = nullptr;
+    int hints = 0;   // --exp l2hints: 2+ uses L2 evict_first for the streamed weight rows on sm < 90
 };
 
 /// Work item `item` of a grid of tiles x nblk: its group, first entry and entries (group -1: past the call's tiles).
@@ -338,7 +355,7 @@ __device__ __forceinline__ void gate_up_item(const Plan& P, const NativeExpertLa
     }
     if (threadIdx.x < C::TT) s_arow[threadIdx.x] = (int) threadIdx.x < n ? P.tok[e0 + threadIdx.x] : 0;
     __syncthreads();
-    const uint64_t pol = evict_first_policy();
+    const uint64_t pol = evict_first_policy(P.hints);
     const float sg = expert_scale<TY>(blob, L, 0), su = expert_scale<TY>(blob, L, 1);
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
     const int i = i0 + 8 * w + g, pos = xh_pos(i);
@@ -422,7 +439,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     for (int r = tid; r < C::ROWS; r += C::NT) s_rowp[r] = blob + L.down_off + (size_t) (n0 + r) * C::ROWB;
     if (tid < C::TT) s_arow[tid] = e0 + tid;
     __syncthreads();
-    const uint64_t pol = evict_first_policy();
+    const uint64_t pol = evict_first_policy(P.hints);
     // the first chunks' weights before the wait (constant data)
     for (int q = 0; q < C::NS - 1; ++q) {
         uint8_t* ws = smem + q * C::SLOT;

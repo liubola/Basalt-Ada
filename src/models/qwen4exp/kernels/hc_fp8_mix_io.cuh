@@ -5,6 +5,7 @@
 
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "hc_fp8_mix_internal.hpp"
 
@@ -43,6 +44,7 @@ struct Inputs {
     const float* w_norm;    // [4H], (1 + w)
     float epsilon;
     int columns;
+    int hints = 0;   // --exp l2hints: 2+ reads the FP8 weights with L2 evict_first
 };
 
 __device__ __forceinline__ float gate_of(const Inputs& o, int row) { return 2.F * sigmoid(o.inj_prev[row] * .25F); }
@@ -157,6 +159,7 @@ struct UpOutput {
     std::uint16_t* tap_bf16; // optional BF16 tap output, [m][tap_ld]
     std::int64_t tap_ld;
     int columns;
+    int hints = 0;           // --exp l2hints: 2+ reads the FP8 weights with L2 evict_first
 };
 
 // Store adjacent FP32 sigmoid values in 8-feature groups. Rotate the shared-memory bank groups by feature block so MMA

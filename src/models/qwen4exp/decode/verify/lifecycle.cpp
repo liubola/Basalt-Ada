@@ -35,6 +35,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
@@ -572,6 +573,23 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_ >= 0 ? device_ : 0);
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device_ >= 0 ? device_ : 0);
         read_ahead_bytes_ = (uint64_t) l2 / 8 * 7;
+        {
+            // --exp l2hints=<0|1|2>: 1 = GDN state L2 evict_last, 2 = state + weight/pooled-key evict_first.
+            const int l2h = (int) basalt::core::exp_flag("l2hints", 0);
+            basalt::kernels::l2_hints_set(l2h);
+            if (l2h > 0) {
+                const uint64_t state_bytes = (uint64_t) g.n_gdn_layers() * (uint64_t) g.ssm_state_size *
+                                             (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size * 4ull;
+                const bool fits = l2 > 0 && state_bytes * 10ull <= (uint64_t) l2 * 9ull;
+                basalt::log::info("basalt verify",
+                                  "l2hints=%d l2=%d state_bytes=%llu state*10<=l2*9=%s", l2h, l2,
+                                  (unsigned long long) state_bytes, fits ? "true" : "false");
+                if (!fits)
+                    basalt::log::warn("basalt verify",
+                                      "l2hints=%d: GDN state %llu B x10 exceeds L2 %d B x9: evict_last hints may self-evict",
+                                      l2h, (unsigned long long) state_bytes, l2);
+            }
+        }
         // Leave SMs free for cm_ (indexer/PLE commit + gdn_commit_layers_dyn): both gdn_commit_finish_kernel and
         // gdn_commit_layers_dyn_kernel use 168 regs x 256 threads (43,008 / 65,536 regs per SM = 1 block/SM), so
         // fin_blocks_ == sms can starve cm_ and deadlock waiting on ctl_word(ctl, set, 3) (commit finisher: kind 3).

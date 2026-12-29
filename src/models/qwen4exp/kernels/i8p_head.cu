@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "smem_opt_in.cuh"
 #include "basalt/log.hpp"
@@ -100,7 +101,9 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, ui
 
 // lane L's blocks of row `row` (L and L + 32): four groups of 384 B hi6 and 128 B low per row
 template <bool Low, bool Stream>
-__device__ __forceinline__ void load_row(const uint8_t* __restrict__ w, int row, int lane, i8p::Block (&b)[2]) {
+__device__ __forceinline__ void load_row(const uint8_t* __restrict__ w, int row, int lane, i8p::Block (&b)[2],
+                                         int l2_hints = 0) {
+    const uint64_t l2pol = l2_first_policy();
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int blk = lane + 32 * i;
@@ -108,9 +111,15 @@ __device__ __forceinline__ void load_row(const uint8_t* __restrict__ w, int row,
         const uint2* t = reinterpret_cast<const uint2*>(w + i8p::top_at(row, blk));
         const uint2* l = reinterpret_cast<const uint2*>(w + i8p::low_at(row, blk));
         if constexpr (Stream) {
-            b[i].nib = __ldcs(n);
-            b[i].top = __ldcs(t);
-            if constexpr (Low) b[i].low = __ldcs(l);
+            if (l2_hints >= 2) {
+                b[i].nib = l2_ld_nc_u4_first(n, l2pol);
+                b[i].top = l2_ld_u2_first(t, l2pol);
+                if constexpr (Low) b[i].low = l2_ld_u2_first(l, l2pol);
+            } else {
+                b[i].nib = __ldcs(n);
+                b[i].top = __ldcs(t);
+                if constexpr (Low) b[i].low = __ldcs(l);
+            }
         } else {
             b[i].nib = __ldg(n);
             b[i].top = __ldg(t);
@@ -175,7 +184,7 @@ template <int NC>
 __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
                                                   const int8_t* x, const float* xs, float* __restrict__ y, int n_rows,
                                                   int ld, const int32_t* ids, int per_block, const int* __restrict__ k,
-                                                  const VScratch* __restrict__ vs) {
+                                                  const VScratch* __restrict__ vs, int l2_hints) {
     __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
     __shared__ float sa[kCols];
     __shared__ uint32_t list[kListCap];
@@ -186,9 +195,9 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
     if (keep == 0) {
         const int row0 = blockIdx.x * WPB + warp, stride = gridDim.x * WPB;
         // the weights are constant: the first row before the wait (a listed row's id may be the launch before's output)
-        if (ids == nullptr && row0 < n_rows) load_row<true, true>(w, row0, lane, cur);
+        if (ids == nullptr && row0 < n_rows) load_row<true, true>(w, row0, lane, cur, l2_hints);
         pdl_wait();
-        if (ids != nullptr && row0 < n_rows) load_row<true, false>(w, max(ids[row0], 0), lane, cur);
+        if (ids != nullptr && row0 < n_rows) load_row<true, false>(w, max(ids[row0], 0), lane, cur, l2_hints);
         load_x<NC>(x, sx);
         if (tid < NC) sa[tid] = xs[tid];
         __syncthreads();
@@ -196,8 +205,8 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
             const int r = ids != nullptr ? max(ids[i], 0) : i;
             if (i + stride < n_rows) {
                 const int rn = ids != nullptr ? max(ids[i + stride], 0) : i + stride;
-                if (ids != nullptr) load_row<true, false>(w, rn, lane, nxt);
-                else load_row<true, true>(w, rn, lane, nxt);
+                if (ids != nullptr) load_row<true, false>(w, rn, lane, nxt, l2_hints);
+                else load_row<true, true>(w, rn, lane, nxt, l2_hints);
             }
             int s[NC];
             row_sums<NC>(cur, sx, lane, s);
@@ -230,9 +239,9 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
     }
     __syncthreads();
     const int n = cnt;
-    if (warp < n) load_row<true, false>(w, r0 + (int) (list[warp] & 0xffffu), lane, cur);
+    if (warp < n) load_row<true, false>(w, r0 + (int) (list[warp] & 0xffffu), lane, cur, l2_hints);
     for (int i = warp; i < n; i += WPB) {
-        if (i + WPB < n) load_row<true, false>(w, r0 + (int) (list[i + WPB] & 0xffffu), lane, nxt);
+        if (i + WPB < n) load_row<true, false>(w, r0 + (int) (list[i + WPB] & 0xffffu), lane, nxt, l2_hints);
         int s[NC];
         row_sums<NC>(cur, sx, lane, s);
         const uint32_t e = list[i];
@@ -279,7 +288,7 @@ template <int NC>
 __global__ void __launch_bounds__(kTcNT, 1) i8p_screen_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
                                                               const int8_t* x, const float* xs, float* __restrict__ y,
                                                               int n_out, int ld, const int* __restrict__ k,
-                                                              VScratch* __restrict__ vs) {
+                                                              VScratch* __restrict__ vs, int l2_hints) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     uint8_t* buf = smem;
@@ -645,7 +654,8 @@ __device__ __forceinline__ void emit_max(float (&lmax)[NC], const int* bad, int 
 template <int NC>
 __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
                                                     const int8_t* x, const float* xs, float* __restrict__ y, int n_out,
-                                                    int ld, const int* __restrict__ k, VScratch* __restrict__ vs) {
+                                                    int ld, const int* __restrict__ k, VScratch* __restrict__ vs,
+                                                    int l2_hints) {
     __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
     __shared__ int off[kCols][2];   // the sum's offsets of the lower and the upper edge: -128 sum x + 3 sum_{x<0|x>0} x
     __shared__ float sa[kCols];
@@ -655,7 +665,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     const int keep = __ldg(k);   // set before the launch
     const int row0 = blockIdx.x * WPB + warp, stride = gridDim.x * WPB;
     i8p::Block cur[2], nxt[2];
-    if (keep != 0 && row0 < n_out) load_row<false, true>(w, row0, lane, cur);   // constant
+    if (keep != 0 && row0 < n_out) load_row<false, true>(w, row0, lane, cur, l2_hints);   // constant
     pdl_wait();
     if (keep == 0) return;   // the exact pass takes every row
     load_x<NC>(x, sx);
@@ -695,7 +705,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     const int lo = lane < NC ? off[lane][0] : 0, hi = lane < NC ? off[lane][1] : 0;
     const float sal = lane < NC ? sa[lane] : 0.0f;
     for (int row = row0; row < n_out; row += stride) {
-        if (row + stride < n_out) load_row<false, true>(w, row + stride, lane, nxt);
+        if (row + stride < n_out) load_row<false, true>(w, row + stride, lane, nxt, l2_hints);
         uint32_t h[2][8];
         i8p::hi6(cur[0], h[0]);
         i8p::hi6(cur[1], h[1]);
@@ -825,18 +835,19 @@ void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int 
     }
     if (k != nullptr)
         launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(kTcNT), kScreenSmem, s, w, sw, x.codes, x.scales,
-                   y, n_rows, ld, k, vs);
+                   y, n_rows, ld, k, vs, l2_hints_get());
 #else
     int screen = 0, grid = 0;
     grids<NC>(screen, grid);
     if (k != nullptr)
-        launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld, k, vs);
+        launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld, k, vs,
+                   l2_hints_get());
 #endif
     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
     const int per_block = (n_rows + grid - 1) / grid;
     grid = (n_rows + per_block - 1) / per_block;
     launch_pdl(i8p_rows_kernel<NC>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld, ids,
-               per_block, k, (const VScratch*) vs);
+               per_block, k, (const VScratch*) vs, l2_hints_get());
 }
 
 void launch_cols(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ld, const int32_t* ids, int ncols,

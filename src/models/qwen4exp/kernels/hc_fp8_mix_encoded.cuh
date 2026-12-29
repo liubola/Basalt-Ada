@@ -149,7 +149,8 @@ __device__ __forceinline__ void fp8_mma_compute_stage_compact_x(const std::uint8
 // When Stages >= Steps, every stage is single-use: only `full` barriers are allocated and empty handshakes are omitted.
 template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128, bool CompactX = false>
 __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1) void down_small(
-    const __grid_constant__ Fp8TmaDescriptors maps, float* partials, int columns) {
+    const __grid_constant__ Fp8TmaDescriptors maps, float* partials, int columns, int l2_hints) {
+    (void) l2_hints;
     if (threadIdx.x == 0) trigger_dependents();
     using S = SmallDownSchedule<Sg, Columns, Stages>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK;
@@ -273,7 +274,8 @@ __device__ __forceinline__ void down_small_run_stages(const std::uint8_t* x, con
 template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
 __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads,
                              SmallDownSchedule<Sg, Columns, Stages>::kMinBlocksPerSm) void down_small(
-    const std::uint8_t* __restrict__ activation, const std::uint8_t* __restrict__ weight, float* partials, int columns) {
+    const std::uint8_t* __restrict__ activation, const std::uint8_t* __restrict__ weight, float* partials, int columns,
+    int l2_hints) {
     using S = SmallDownSchedule<Sg, Columns, Stages>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK;
     constexpr int Steps = Sg::kSegmentK / K;
@@ -288,6 +290,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads,
     const int first_k = part * Steps;
     const int token0 = Sg::kTokenMajorPartials ? blockIdx.y * Columns : 0;
     const int tid = threadIdx.x;
+    const uint64_t l2pol = l2_first_policy();
 
     auto stage_tile = [&](int stage, int kt) {
         const int k_base = (first_k + kt) * K;
@@ -312,9 +315,10 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads,
             const int seg = task - r * SegsPerRow;
             const int logical_byte = seg * 16;
             const int physical_byte = fp8_mma_shared_byte<S>(r, logical_byte);
-            cp_async<16, Cache::cg>(
-                ws + r * K + physical_byte,
-                weight + (std::size_t) (row + r) * Sg::kTotal + k_base + logical_byte);
+            void* wd = ws + r * K + physical_byte;
+            const void* wsrc = weight + (std::size_t) (row + r) * Sg::kTotal + k_base + logical_byte;
+            if (l2_hints >= 2) l2_cp_async16(smem_addr(wd), wsrc, l2pol);
+            else cp_async<16, Cache::cg>(wd, wsrc);
         }
         cp_commit();
     };

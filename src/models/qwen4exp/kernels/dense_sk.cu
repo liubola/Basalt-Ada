@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 #include "basalt/log.hpp"
 #include "../../../kernels/cuda/sm_count_cache.hpp"
 
@@ -49,7 +50,7 @@ static_assert(Chain<4>::K == 2048 && Chain<8>::K == 4096, "chain shapes");
 template <int T, int CH>
 __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                                     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
-                                                                    const uint8_t* __restrict__ x) {
+                                                                    const uint8_t* __restrict__ x, int l2_hints) {
     static_assert(T >= 1 && T <= 8, "a tile of one to eight columns");
     using C = Chain<CH>;
     constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
@@ -69,8 +70,14 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     uint4 wv[CH];
     if (g < n0 + n1) {
         const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * 16;
+        if (l2_hints >= 2) {
+            const uint64_t l2pol = l2_first_policy();
 #pragma unroll
-        for (int c = 0; c < CH; ++c) wv[c] = __ldcs(reinterpret_cast<const uint4*>(wr + (size_t) c * 512));
+            for (int c = 0; c < CH; ++c) wv[c] = l2_ld_u4_first(wr + (size_t) c * 512, l2pol);
+        } else {
+#pragma unroll
+            for (int c = 0; c < CH; ++c) wv[c] = __ldcs(reinterpret_cast<const uint4*>(wr + (size_t) c * 512));
+        }
     }
     const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
     pdl_wait();
@@ -174,6 +181,12 @@ __device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) { 
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                  :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
 }
+__device__ __forceinline__ void cp16w(void* dst, const void* src, int l2_hints, uint64_t l2pol) {
+    if (l2_hints >= 2)
+        l2_cp_async16((unsigned) __cvta_generic_to_shared(dst), src, l2pol);
+    else
+        cp16(dst, src);
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
 
@@ -203,7 +216,7 @@ struct Steps {
 template <int CH, int BM, int BN, int WM, int WN, int ST, bool RowsOnX>
 __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                            const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
-                                                           const uint8_t* __restrict__ x, int ncols) {
+                                                           const uint8_t* __restrict__ x, int ncols, int l2_hints) {
     using C = Chain<CH>;
     using S = Steps<CH>;
     constexpr int NT = 32 * WM * WN, K = C::K, NB = C::NB, Q = C::Q, TM = BM / WM, TN = BN / WN, MI = TM / 16, NI = TN / 8;
@@ -222,13 +235,14 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
     const uint8_t* wrow = wm + (size_t) row0 * K;
     const int nvalid = min(BN, ncols - tok0);
 
+    const uint64_t l2pol = l2_first_policy();
     auto load_a = [&](int st, int i) {
         const int off = S::c(i) * 512 + S::h(i) * 128;
         uint8_t* d = sa + st * BM * 128;
 #pragma unroll
         for (int u = 0; u < BM * 8 / NT; ++u) {
             const int e = tid + u * NT, r = e >> 3, j = e & 7;
-            cp16(d + sw(r, j), wrow + (size_t) r * K + off + j * 16);
+            cp16w(d + sw(r, j), wrow + (size_t) r * K + off + j * 16, l2_hints, l2pol);
         }
     };
     auto load_b = [&](int st, int i) {
@@ -419,7 +433,8 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
     const unsigned rblocks = (n0 + n1) / BM, ntiles = (ncols + BN - 1) / BN;
     const dim3 grid = RowsOnX ? dim3(rblocks, ntiles) : dim3(ntiles, rblocks);
     launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST, RowsOnX>, grid,
-               dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
+               dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols,
+               l2_hints_get());
 }
 
 // Small-window tensor-core form (1..8 tokens, BN = 8): four warps cooperate on the same contiguous 512-byte chunk per
@@ -428,7 +443,7 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
 template <int CH, int BM, int ST>
 __global__ void __launch_bounds__(128, 2) dense_sk_mma_k4_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
                                                                  const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
-                                                                 const uint8_t* __restrict__ x, int ncols) {
+                                                                 const uint8_t* __restrict__ x, int ncols, int l2_hints) {
     static_assert((CH == 4 || CH == 8) && (BM == 8 || BM == 16) && ST >= 2 && ST <= Chain<CH>::NC, "valid small-M MMA shape");
     using C = Chain<CH>;
     using S = Steps<CH>;
@@ -453,11 +468,12 @@ __global__ void __launch_bounds__(128, 2) dense_sk_mma_k4_kernel(const uint8_t* 
     const float* rs = reinterpret_cast<const float*>(wm + (size_t) n_out * K);
     const int nvalid = min(8, ncols);
 
+    const uint64_t l2pol = l2_first_policy();
     auto load_a = [&](int st, int c) {
 #pragma unroll
         for (int u = 0; u < (BM * 32) / NT; ++u) {
             const int e = tid + u * NT, r = e >> 5, col16 = e & 31;
-            cp16(sa[st][col16 >> 3] + sw(r, col16 & 7), wrow + (size_t) r * K + c * 512 + col16 * 16);
+            cp16w(sa[st][col16 >> 3] + sw(r, col16 & 7), wrow + (size_t) r * K + c * 512 + col16 * 16, l2_hints, l2pol);
         }
     };
     auto load_b = [&](int st, int c) {
@@ -571,7 +587,7 @@ template <int CH, int BM, int ST>
 __global__ void __launch_bounds__(128, 2) dense_sk_mma_k4_half_kernel(const uint8_t* __restrict__ w,
                                                                       float* __restrict__ y, int n_out,
                                                                       const uint8_t* __restrict__ x, int ncols,
-                                                                      int half) {
+                                                                      int half, int l2_hints) {
     static_assert(CH == 4 && BM == 16 && ST == 3, "half kernel shape");
     using C = Chain<CH>;
     using S = Steps<CH>;
@@ -602,12 +618,13 @@ __global__ void __launch_bounds__(128, 2) dense_sk_mma_k4_half_kernel(const uint
         const int b = (int) blockIdx.x + t * (int) gridDim.x;
         return ((b >> 4) * 32 + half * 16 + (b & 15)) * 16;
     };
+    const uint64_t l2pol = l2_first_policy();
     auto load_a = [&](int st, int row0, int c) {
         const uint8_t* wrow = w + (size_t) row0 * K;
 #pragma unroll
         for (int u = 0; u < (BM * 32) / NT; ++u) {
             const int e = tid + u * NT, r = e >> 5, col16 = e & 31;
-            cp16(sa[st][col16 >> 3] + sw(r, col16 & 7), wrow + (size_t) r * K + c * 512 + col16 * 16);
+            cp16w(sa[st][col16 >> 3] + sw(r, col16 & 7), wrow + (size_t) r * K + c * 512 + col16 * 16, l2_hints, l2pol);
         }
     };
     auto load_b = [&](int st, int c) {
@@ -706,13 +723,13 @@ __global__ void __launch_bounds__(128, 2) dense_sk_mma_k4_half_kernel(const uint
 template <int CH, int BM, int ST>
 void launch_mma_k4(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     launch_pdl(dense_sk_mma_k4_kernel<CH, BM, ST>, dim3((unsigned) ((n0 + n1) / BM)), dim3(128), (size_t) 0, s,
-               (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
+               (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols, l2_hints_get());
 }
 
 template <int T, int CH>
 void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     launch_pdl(dense_sk_kernel<T, CH>, dim3((unsigned) ((n0 + n1) / kRowsPerCta), (unsigned) tiles), dim3(kRowsPerCta * 32), (size_t) 0,
-               s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+               s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, l2_hints_get());
 }
 
 // tiles of eight columns in one launch, then the last tile of fewer (its own launch)
@@ -822,7 +839,7 @@ void dense_sk_half(const void* w, float* y, int n_out, const void* x_q8_1, int n
     }
     if (grid > ntiles) grid = ntiles;
     launch_pdl(dense_sk_mma_k4_half_kernel<4, 16, 3>, dim3((unsigned) grid), dim3(128), (size_t) 0, (cudaStream_t) stream,
-               (const uint8_t*) w, y, n_out, (const uint8_t*) x_q8_1, ncols, half);
+               (const uint8_t*) w, y, n_out, (const uint8_t*) x_q8_1, ncols, half, l2_hints_get());
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "dense_sk_half: %s", cudaGetErrorString(e));

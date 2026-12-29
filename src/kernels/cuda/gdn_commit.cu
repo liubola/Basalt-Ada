@@ -32,12 +32,14 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_pipe_kernel(GdnComm
 
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks, int max_n) {
     if (a.n_layers <= 0) return;
+    GdnCommitLayers ah = a;
+    ah.l2_hints = l2_hints_get();
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const dim3 grid((unsigned) (blocks > 0 ? blocks : 1)), block(32, RG);
     // three sizes only: the rows a solo verifier can keep, the segmented kernels' rows, and a wide window's
-    if (max_n <= 8) gdn_commit_layers_pipe_kernel<8><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
-    else if (max_n <= kSegMaxT) gdn_commit_layers_pipe_kernel<kSegMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
-    else gdn_commit_layers_pipe_kernel<kRecBlockRows><<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    if (max_n <= 8) gdn_commit_layers_pipe_kernel<8><<<grid, block, 0, (cudaStream_t) stream>>>(ah, conv_blocks);
+    else if (max_n <= kSegMaxT) gdn_commit_layers_pipe_kernel<kSegMaxT><<<grid, block, 0, (cudaStream_t) stream>>>(ah, conv_blocks);
+    else gdn_commit_layers_pipe_kernel<kRecBlockRows><<<grid, block, 0, (cudaStream_t) stream>>>(ah, conv_blocks);
     check("gdn_commit_layers");
 }
 

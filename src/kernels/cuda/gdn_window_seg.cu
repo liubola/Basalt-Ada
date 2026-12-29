@@ -18,9 +18,11 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
         std::exit(1);
     }
 #if !DM_REC_NO_CLUSTERS
+    DecRecArgs ah = a;
+    ah.l2_hints = l2_hints_get();
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
+    by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, ah, rows, state_off, dst, off_c, off_hv); });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_seg");
 #else
     (void) dst; (void) off_c; (void) off_hv;
@@ -55,10 +57,12 @@ static void rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
+    DecRecArgs ah = a;
+    ah.l2_hints = l2_hints_get();
     const auto launch = [&](auto conv, auto rec) {
-        launch_pdl(conv, dim3((unsigned) (a.h_k + a.h_v), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv,
+        launch_pdl(conv, dim3((unsigned) (a.h_k + a.h_v), (unsigned) n_rows), dim3(S), 0, s, ah, rows, state_off, dst, off_c, off_hv,
                    gates, n_tok);
-        launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
+        launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, ah, rows, state_off, dst, off_c, off_hv, gates,
                    n_tok, fold, fold_off);
     };
     if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2, FOLD>);
@@ -104,8 +108,10 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_tok > kSegMaxT) by_nj(a.n_embd, [&](auto nj) { launch_tree32_split<decltype(nj)::value>(a, n_tok, grid, block, s); });
-    else by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    DecRecArgs ah = a;
+    ah.l2_hints = l2_hints_get();
+    if (n_tok > kSegMaxT) by_nj(a.n_embd, [&](auto nj) { launch_tree32_split<decltype(nj)::value>(ah, n_tok, grid, block, s); });
+    else by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, ah, n_tok); });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
 }
 
@@ -113,7 +119,7 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
 namespace {
 // gdn_fold_settle: block (value head x / 4, column group x % 4) of item y's layer z.
 __global__ void __launch_bounds__(S) fold_settle_kernel(const GdnFoldSettle* items, size_t state_stride, size_t p_stride,
-                                                        int h_k, int h_v) {
+                                                        int h_k, int h_v, int l2_hints) {
     const GdnFoldSettle it = items[blockIdx.y];
     const int K = min(it.k, kFoldMaxK);
     if (K <= 0) return;
@@ -123,11 +129,22 @@ __global__ void __launch_bounds__(S) fold_settle_kernel(const GdnFoldSettle* ite
     float* base = it.gdn + (size_t) blockIdx.z * state_stride + ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
     float s[RPG];
+    const uint64_t l2pol = l2_hints >= 1 ? l2_state_policy() : 0ull;
+    if (l2_hints >= 1) {
 #pragma unroll
-    for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+        for (int i = 0; i < RPG; ++i) s[i] = l2_ld_f32(base + i * row_stride, l2pol);
+    } else {
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+    }
     fold_rows(s, it.p + (size_t) blockIdx.z * p_stride, K, h_k, h_v, head % h_k, head, col, tid, rg, lane, fs);
+    if (l2_hints >= 1) {
 #pragma unroll
-    for (int i = 0; i < RPG; ++i) base[i * row_stride] = s[i];
+        for (int i = 0; i < RPG; ++i) l2_st_f32(base + i * row_stride, s[i], l2pol);
+    } else {
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) base[i * row_stride] = s[i];
+    }
 }
 
 // gdn_fold_stash: layer x, segment table entry y.
@@ -190,7 +207,7 @@ void gdn_fold_settle(const GdnFoldSettle* items, int n_items, int n_layers, size
         std::exit(1);
     }
     fold_settle_kernel<<<dim3((unsigned) (h_v * 4), (unsigned) n_items, (unsigned) n_layers), S, 0, (cudaStream_t) stream>>>(
-        items, state_stride, p_stride, h_k, h_v);
+        items, state_stride, p_stride, h_k, h_v, l2_hints_get());
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "gdn_fold_settle: %s", cudaGetErrorString(e)); std::exit(1); }
 }

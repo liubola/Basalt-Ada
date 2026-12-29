@@ -64,6 +64,7 @@ struct DecRecArgs {
     GdnGate gate_act = GdnGate::Sigmoid;
     const int32_t* tree_parent = nullptr;   // optional [n_tok] parent index per node (-1 for root) for tree verify
     const float* ab_add = nullptr;   // dec_gdn_gates: optional [n_tok][2 h_v], added to alpha's then beta's projections
+    int l2_hints = 0;   // --exp l2hints: 1+ places the state loads/stores with L2 evict_last
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
@@ -190,6 +191,7 @@ struct GdnCommitLayers {
     // gdn_commit_layers_dyn / gdn_commit_lazy: layer l's word at in_place[l], nonzero when its window wrote the state and
     // conv history after its rows in place (mid_chain's one-row window), its items then passing; null: none did
     const int32_t* in_place = nullptr;
+    int l2_hints = 0;   // --exp l2hints: 1+ places the state loads/stores with L2 evict_last
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);

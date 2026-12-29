@@ -57,7 +57,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
         const dim3 g((unsigned) score_grid_ctas());
         const auto go = [&](auto kernel, dim3 grid) {
             launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
-                       (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+                       (int) nq, max_blocks, scores, skip_identity ? 1 : 0, l2_hints_get());
         };
         if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
         else if (nq <= 2) go(block_scores_rg_kernel<2, 0>, g);
@@ -74,7 +74,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
     block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks,
-                                                                              scores);
+                                                                              scores, l2_hints_get());
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores: %s", cudaGetErrorString(e)); core::end_engine(1); }
 }
@@ -100,7 +100,7 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
         const int chunk = (int) (nq - off < kSegPlanMax ? nq - off : kSegPlanMax);
         launch_pdl(block_scores_seg_kernel, dim3(gx), dim3(SEG_WARPS * 32), 0, (cudaStream_t) stream, sub,
                    q_idx + (size_t) off * IDX_HEADS * IDX_DIM, steps + (size_t) off * kStepCount, chunk, max_blocks,
-                   scores + (size_t) off * max_blocks, skip_identity ? 1 : 0);
+                   scores + (size_t) off * max_blocks, skip_identity ? 1 : 0, l2_hints_get());
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg: %s", cudaGetErrorString(e)); core::end_engine(1); }
@@ -149,7 +149,7 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
     const int64_t per = (int64_t) TC_NB * TC_ITER;
     const dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + TC_QT - 1) / TC_QT));
     block_scores_tc_kernel<<<grid, 128, bytes, (cudaStream_t) stream>>>(pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach,
-                                                                         scores);
+                                                                         scores, l2_hints_get());
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_tc: %s", cudaGetErrorString(e)); core::end_engine(1); }
@@ -198,7 +198,7 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
     block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
-        pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+        pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores, l2_hints_get());
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

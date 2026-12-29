@@ -64,16 +64,18 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         std::exit(1);
     }
 #if !DM_REC_NO_CLUSTERS
+    DecRecArgs ah = a;
+    ah.l2_hints = l2_hints_get();
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > kSegMaxT) {
-        by_nj(a.n_embd, [&](auto nj) { launch_tree32<decltype(nj)::value>(a, n_tok, grid, block, s); });
+        by_nj(a.n_embd, [&](auto nj) { launch_tree32<decltype(nj)::value>(ah, n_tok, grid, block, s); });
     } else if (a.n_embd == 5120 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
-        const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
+        const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, ah, n_tok); };
         if (a.tree_parent) by_rows<PairTreeK, 20>(n_tok, launch);
         else by_rows<PairK, 20>(n_tok, launch);
     } else {
-        by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+        by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, ah, n_tok); });
     }
     check_gdn(cudaGetLastError(), "dec_gdn_rec");
 #else

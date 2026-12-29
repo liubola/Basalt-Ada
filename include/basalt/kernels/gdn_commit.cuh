@@ -5,6 +5,7 @@
 
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/gdn_window.hpp"
+#include "basalt/kernels/l2_hints.cuh"
 
 #include <cuda_runtime.h>
 
@@ -80,7 +81,11 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
     }
     const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
-    if (l >= 1) {
+    if (a.l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) p.s[r] = l2_ld_f32(base + r * row_stride, l2pol);
+    } else if (l >= 1) {
 #pragma unroll
         for (int r = 0; r < RPG; ++r) p.s[r] = __ldcs(base + r * row_stride);
     } else {
@@ -114,7 +119,11 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
     }
     float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
-    if (l >= 1) {
+    if (a.l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) l2_st_f32(base + r * row_stride, p.s[r], l2pol);
+    } else if (l >= 1) {
 #pragma unroll
         for (int r = 0; r < RPG; ++r) __stcs(base + r * row_stride, p.s[r]);
     } else {
