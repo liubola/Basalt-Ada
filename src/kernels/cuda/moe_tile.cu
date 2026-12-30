@@ -9,6 +9,7 @@
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
+#include "basalt/core/diag.hpp"
 #if BASALT_CUDA_CC >= 90
 #include "kernels/cuda/expert_tma.cuh"
 #else
@@ -355,7 +356,10 @@ void gate_up_down_m1_dp4a_dbg(const Experts& e, const TilePlan& p, const float* 
     m1::m1_gu_kernel<<<(unsigned) (32 * p.pairs), 128, m1::kGuSmem, s>>>(a);
     check("moe m1 gu");
     if (join_event != nullptr) check_err(cudaStreamWaitEvent(s, reinterpret_cast<cudaEvent_t>(join_event), 0), "moe m1 wait");
-    m1::m1_down_kernel<<<128u, 256, m1::kDownSmem, s>>>(a);
+    if (basalt::core::exp_flag("m1_down_v2", 1) != 0)
+        m1::m1_down_kernel<<<128u, 256, m1::kDownSmem, s>>>(a);
+    else
+        m1::m1_down_kernel_v1<<<128u, 256, m1::kDownSmem, s>>>(a);
     check("moe m1 down");
 }
 
@@ -381,7 +385,8 @@ const float* m1_weight_ones() {
 void m1_init() {
     (void) m1_weight_ones();
     if (cudaFuncSetAttribute(m1::m1_gu_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, m1::kGuSmem) != cudaSuccess ||
-        cudaFuncSetAttribute(m1::m1_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, m1::kDownSmem) != cudaSuccess) {
+        cudaFuncSetAttribute(m1::m1_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, m1::kDownSmem) != cudaSuccess ||
+        cudaFuncSetAttribute(m1::m1_down_kernel_v1, cudaFuncAttributeMaxDynamicSharedMemorySize, m1::kDownSmem) != cudaSuccess) {
         basalt::log::error("basalt", "m1 kernel smem: %s", cudaGetErrorString(cudaGetLastError()));
         std::abort();
     }

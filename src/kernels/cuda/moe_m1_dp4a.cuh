@@ -53,7 +53,7 @@ constexpr int kGuPairs = 2;                         // 8-channel row blocks per 
 constexpr int kDownWarps = 8;                       // warps per CTA = one per slot (k <= 8)
 constexpr int kDownWarpsBytes = 16 * kDownRow;      // 16 channels x 288 B = 4608 B per slot
 constexpr int kGuSmem = kGuPairs * kGuC4Chunks * kGuC4Bytes + 4096 + kGuPairs * 8 * 2 * 4;   // weights + x + parts
-constexpr int kDownSmem = kDownWarps * (kDownWarpsBytes + 1024) + kDownWarps * 16 * 4;   // weights + h rows + y
+constexpr int kDownSmem = kDownWarps * (kDownWarpsBytes + 1024) + kDownWarps * 16 * 4 + 32;   // weights + h rows + y + router w
 
 struct M1Plan {
     const unsigned long long* ptr = nullptr;
@@ -284,12 +284,143 @@ __global__ void __launch_bounds__(128, 2) m1_gu_kernel(const M1Args a) {
 }
 
 // Kernel 2: down + the router's top-k weighted sum into out[n] (row 0 of the parts buffer).  Grid 128 CTAs x 8 warps
+// (256 threads): one CTA is a 16-channel block of all k <= 8 groups, warp g the group g (its 16 weight rows and h row
+// staged in its own shared slice).  The weights are copied through L2 in 32-byte-sector-aligned block stages (stage 0
+// adds sectors 0-1 of every row, stage b adds sector b+1), each stage a cp.async group; the first two stages are issued
+// before any plan/h load and the pipeline keeps two stages in flight while each block's chains run (lookahead 2), so
+// the decode/MMA work overlaps the stream.  The chain arithmetic and the slot-ordered combine are unchanged.
+__device__ __forceinline__ void m1_down_stage(uint8_t* wb, const uint8_t* wsrc, int stage, int lane, uint64_t pol) {
+    if (stage == 0) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int idx = lane + 32 * j;
+            const int row = idx >> 2, ch = idx & 3;
+            const int q = row * 18 + ch;
+            cp_async16(wb + q * 16, wsrc + q * 16, pol);
+        }
+    } else {
+        const int base = 4 + 2 * (stage - 1);
+        const int row = lane >> 1, ch = lane & 1;
+        const int q = row * 18 + base + ch;
+        cp_async16(wb + q * 16, wsrc + q * 16, pol);
+    }
+    cp_commit();
+}
+
+// one block's decode + four mma chains; the h words come from the warp's staged row
+__device__ __forceinline__ void m1_down_block(const uint8_t* wb, const uint8_t* hb, int b, int gl, int c,
+                                              float (&acc)[4][4]) {
+    uint32_t pe[8], po[8];
+    decode_row8(wb + (size_t) (2 * gl) * kDownRow + b * 36, c, pe);
+    decode_row8(wb + (size_t) (2 * gl + 1) * kDownRow + b * 36, c, po);
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const uint32_t* const hw = reinterpret_cast<const uint32_t*>(hb) + b * 32 + 8 * c + 2 * m;
+        const uint32_t af[4] = {pe[2 * m], po[2 * m], pe[2 * m + 1], po[2 * m + 1]};
+        mma_f16(acc[m], af, hw[0], hw[1]);
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) m1_down_kernel(const M1Args a) {
+    extern __shared__ __align__(16) uint8_t smem[];
+    uint8_t* const wbuf = smem;                                        // [8][16 * 288]
+    uint8_t* const hbuf = smem + kDownWarps * kDownWarpsBytes;         // [8][1024] h rows
+    float* const sy = reinterpret_cast<float*>(hbuf + kDownWarps * 1024);   // [8][16] per-slot y
+    float* const sw = sy + kDownWarps * 16;                                 // [8] router weights
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int gl = lane >> 2, c = lane & 3;
+    const int n0 = (int) blockIdx.x * 16;
+    const int kk = a.k;
+    const uint64_t pol = evict_policy();
+    uint8_t* const wb = wbuf + (size_t) warp * kDownWarpsBytes;
+    uint8_t* const hb = hbuf + (size_t) warp * 1024;
+    float wreg = 0.0f;
+    float shpref = 0.0f;
+    if (warp < kk) {
+        const uint8_t* const blob = reinterpret_cast<const uint8_t*>(a.plan.ptr[warp]);
+        const uint8_t* const wsrc = blob + kDownOff + (size_t) n0 * kDownRow;
+        m1_down_stage(wb, wsrc, 0, lane, pol);
+        m1_down_stage(wb, wsrc, 1, lane, pol);
+        if (tid < kk) wreg = a.weights[tid];
+        const int entry = a.plan.start[warp];
+        const int slot = a.plan.dst[entry];
+        float sd;
+        asm volatile("ld.global.f32 %0, [%1];" : "=f"(sd) : "l"(blob + kTailOff + 8));
+        const uint8_t* const hsrc = reinterpret_cast<const uint8_t*>(a.h16) + (size_t) entry * 1024;
+        const uint4 h0 = *reinterpret_cast<const uint4*>(hsrc + lane * 16);
+        const uint4 h1 = *reinterpret_cast<const uint4*>(hsrc + (lane + 32) * 16);
+        reinterpret_cast<uint4*>(hb)[lane] = h0;
+        reinterpret_cast<uint4*>(hb)[lane + 32] = h1;
+        float acc[4][4] = {};
+        // lookahead-2 block pipeline: issue stage b+2, wait for stage b, compute block b
+        m1_down_stage(wb, wsrc, 2, lane, pol);
+        if (a.shared != nullptr && tid < 16)
+            asm volatile("ld.global.f32 %0, [%1];" : "=f"(shpref) : "l"(a.shared + n0 + tid));
+        cp_wait<2>(); __syncwarp();
+        m1_down_block(wb, hb, 0, gl, c, acc);
+        m1_down_stage(wb, wsrc, 3, lane, pol);
+        cp_wait<2>(); __syncwarp();
+        m1_down_block(wb, hb, 1, gl, c, acc);
+        m1_down_stage(wb, wsrc, 4, lane, pol);
+        cp_wait<2>(); __syncwarp();
+        m1_down_block(wb, hb, 2, gl, c, acc);
+        m1_down_stage(wb, wsrc, 5, lane, pol);
+        cp_wait<2>(); __syncwarp();
+        m1_down_block(wb, hb, 3, gl, c, acc);
+        m1_down_stage(wb, wsrc, 6, lane, pol);
+        cp_wait<2>(); __syncwarp();
+        m1_down_block(wb, hb, 4, gl, c, acc);
+        m1_down_stage(wb, wsrc, 7, lane, pol);
+        cp_wait<2>(); __syncwarp();
+        m1_down_block(wb, hb, 5, gl, c, acc);
+        cp_wait<1>(); __syncwarp();
+        m1_down_block(wb, hb, 6, gl, c, acc);
+        cp_wait<0>(); __syncwarp();
+        m1_down_block(wb, hb, 7, gl, c, acc);
+        if (c == 0) {
+            const float ye = __fmul_rn(__fadd_rn(__fadd_rn(acc[0][0], acc[1][0]), __fadd_rn(acc[2][0], acc[3][0])), sd);
+            const float yo = __fmul_rn(__fadd_rn(__fadd_rn(acc[0][2], acc[1][2]), __fadd_rn(acc[2][2], acc[3][2])), sd);
+            sy[slot * 16 + 2 * gl] = ye;
+            sy[slot * 16 + 2 * gl + 1] = yo;
+        }
+    } else if (tid < kk) {
+        wreg = a.weights[tid];
+    }
+    if (tid < kk) sw[tid] = wreg;
+    __syncthreads();
+    if (tid < 16) {
+        if (kk == 8) {
+            float sum = cb_mul(sy[tid], sw[0]);
+            sum = cb_fma(sy[16 + tid], sw[1], sum);
+            sum = cb_fma(sy[32 + tid], sw[2], sum);
+            sum = cb_fma(sy[48 + tid], sw[3], sum);
+            sum = cb_fma(sy[64 + tid], sw[4], sum);
+            sum = cb_fma(sy[80 + tid], sw[5], sum);
+            sum = cb_fma(sy[96 + tid], sw[6], sum);
+            sum = cb_fma(sy[112 + tid], sw[7], sum);
+            if (a.shared != nullptr) sum = cb_add(sum, shpref);
+            if (a.dbg_parts != nullptr)
+                for (int s2 = 0; s2 < kk; ++s2) a.dbg_parts[(size_t) s2 * kHidden + n0 + tid] = sy[s2 * 16 + tid];
+            a.out[n0 + tid] = sum;
+        } else {
+            float sum = cb_mul(sy[tid], sw[0]);
+            for (int s2 = 1; s2 < kk; ++s2) sum = cb_fma(sy[s2 * 16 + tid], sw[s2], sum);
+            if (a.shared != nullptr) sum = cb_add(sum, shpref);
+            if (a.dbg_parts != nullptr)
+                for (int s2 = 0; s2 < kk; ++s2) a.dbg_parts[(size_t) s2 * kHidden + n0 + tid] = sy[s2 * 16 + tid];
+            a.out[n0 + tid] = sum;
+        }
+    }
+}
+
+// The previous down kernel (kept for --exp m1_down_v2=0 A/B): cp.async full rows, one burst per warp.
+// Kernel 2: down + the router's top-k weighted sum into out[n] (row 0 of the parts buffer).  Grid 128 CTAs x 8 warps
 // (256 threads): one CTA is a 16-channel block of all k <= 8 groups, warp w the slot w (its group's 16 weight rows
 // and h row staged in its own shared slice).  Each warp runs the tile path's 4 chains itself over the 16 rows
 // (A rows 0..7 = even channels 2g, rows 8..15 = odd channels 2g + 1; B column 0 = the group's h row); the c == 0
 // lanes write the entry's 16 y values, then one __syncthreads and threads 0..15 form the weighted sum in slot order
 // with the engine combine's fmul.rn.ftz + fma.rn.ftz chain, then add.rn.ftz the shared row when given.
-__global__ void __launch_bounds__(256, 1) m1_down_kernel(const M1Args a) {
+__global__ void __launch_bounds__(256, 1) m1_down_kernel_v1(const M1Args a) {
     extern __shared__ __align__(16) uint8_t smem[];
     uint8_t* const wbuf = smem;                                        // [8][16 * 288]
     uint8_t* const hbuf = smem + kDownWarps * kDownWarpsBytes;         // [8][1024] h rows
@@ -353,5 +484,6 @@ __global__ void __launch_bounds__(256, 1) m1_down_kernel(const M1Args a) {
         a.out[n0 + tid] = sum;
     }
 }
+
 
 }  // namespace basalt::kernels::moe::m1
