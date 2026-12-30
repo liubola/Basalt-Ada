@@ -64,6 +64,10 @@ public:
     /// finish(), then the FP32 row scales), which every kernel of this head reads (i8p_head.hpp, head_topk.hpp); null
     /// without the pack's head_i8 section.
     const void* i8p() const { return i8p_; }
+    /// The pruned-head index built by finish() when --exp pruned_head=<c> is on (null: off or not built); and its
+    /// per-window query scratch. Both device buffers owned by this head (kernels/pruned_head.hpp).
+    const void* pruned() const { return pruned_; }
+    void* pruned_scratch() const { return pruned_ws_; }
     /// Whether the verify window's two-stage head reads this head (a Q8_0 head in bit planes, or the int8 head).
     bool screened() const { return planes_planned() || i8p_ != nullptr; }
     /// The form this head loaded in (plan_form's, unless its 2-bit copy did not fit).
@@ -79,6 +83,8 @@ private:
     int type_ = -1;
     bool planes_ = false;
     void* i8p_ = nullptr;
+    void* pruned_ = nullptr;
+    void* pruned_ws_ = nullptr;
 };
 
 /// `token_embd.weight` in its GGUF form (the IQ model files), in mapped pinned host memory: a row

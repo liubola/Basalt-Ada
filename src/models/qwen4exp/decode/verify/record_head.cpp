@@ -7,6 +7,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/models/qwen4exp/kernels/pruned_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
@@ -155,10 +156,16 @@ bool Verifier::WindowRecorder::head() {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
                     // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
-                    if (v_.head_keep_d_ != nullptr && !all_rows && T <= i8p_vhead_columns())
-                        i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
-                                  v_.head_keep_d_, v_.vhead_scratch_, cs);
-                    else
+                    if (v_.head_keep_d_ != nullptr && !all_rows && T <= i8p_vhead_columns()) {
+                        const double pruned_c = basalt::core::exp_flag("pruned_head", 0.0);
+                        if (pruned_c > 0.0 && v_.head_->pruned() != nullptr && v_.head_->pruned_scratch() != nullptr)
+                            pruned_head_query(v_.head_->pruned(), v_.head_->pruned_scratch(), v_.head_->i8p(), (int) N,
+                                              (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, v_.head_keep_d_,
+                                              (float) pruned_c, cs);
+                        else
+                            i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
+                                      v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    } else
                         i8p_head(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
                 } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored

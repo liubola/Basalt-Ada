@@ -1,4 +1,5 @@
 // basalt/program/measure/dump_set.hpp - the activation dumps that run once, after a request.
+#include <cstddef>
 //
 // `--dump-mixed` writes the head's input and `--dump-residual` the final residual: both read one buffer back from the
 // device and write it with a small header, and both exist so a Python side can bisect the head against the layers.
@@ -23,6 +24,10 @@ struct HostDumpContext {
     const Options* o = nullptr;
     const basalt::core::ModelGeometry* g = nullptr;
     const basalt::core::SessionState* ss = nullptr;
+    // The head inputs collected by the verify-window decode path (one row of n_embd floats per committed token, in order).
+    // Null: fall back to `ss.block.mixed` (the non-spec path writes it).
+    const float* mixed = nullptr;
+    size_t mixed_rows = 0;
 };
 
 /// `--dump-mixed`, `--dump-residual`: read the activation back and write it.  Returns 0, or the exit code on failure

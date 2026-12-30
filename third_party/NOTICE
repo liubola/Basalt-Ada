@@ -1,0 +1,29 @@
+Third-party notices for files ported into this tree.
+
+================================================================================
+Seppia 0.7.0 (https://github.com/ScrapeGraphAI/seppia / seppia-0.7.0.tar.gz)
+================================================================================
+
+Source: seppia 0.7.0, src/kernels/head/pruned_unembed.cu (PrunedHead: 4-plane weight index,
+Cauchy-Schwarz bound screening, exact row recomputation) and the design of its build/query
+pipeline (pruned_unembed.h, src/models/common/pruned_head.h).
+
+License: Business Source License 1.1, Copyright (c) 2026 ScrapeGraphAI Inc. (d/b/a Sfumato AI).
+The full license text is reproduced in third_party/seppia/LICENSE.
+
+Files ported from seppia 0.7.0 (adapted; each keeps the notice in its header):
+  - include/basalt/models/qwen4exp/kernels/pruned_head.hpp
+  - src/models/qwen4exp/kernels/pruned_head.cu
+
+Modifications ("ported from seppia 0.7.0, adapted"):
+  - Index built from basalt's pack head_i8 int8 rows + FP32 row scales (raw row-major codes before
+    i8p_pack) instead of seppia's weights::Dense formats.
+  - Query screens with basalt's W8A8 int8 activation (w8a8_quantize plane: xq int8 + per-token
+    scale) as 8-bit offset-binary bit planes, using the sm_89 b1 xor.popc MMA (seppia's b16 path)
+    and a dp4a mask LUT for sparse plane2/plane3 refinements.
+  - Exact survivor/seed recomputation reads basalt's i8p bit-plane head layout and applies
+    i8p_head's epilogue (i8_value), so exact logits are bit-identical to the dense int8 head.
+  - Threshold, seed pool, survivor lists, and the dense fallback are device-side (graph-capturable);
+    the query is gated by --exp pruned_head=<c> (radius scale c; default 0 = off).
+  - No logit softcap (the basalt Qwen4 head has none); top-k boundary is the exact seed pool's
+    keep-th largest logit.

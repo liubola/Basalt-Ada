@@ -23,23 +23,34 @@ int write_host_dumps(const HostDumpContext& c, std::string& err) {
     (void) err;
 
     if (!o.dump_mixed.empty()) {
-        std::vector<float> mx((size_t) g.n_embd);
-        if (basalt::core::device_copy(mx.data(), ss.block.mixed, mx.size() * sizeof(float), cudaMemcpyDeviceToHost) !=
-            cudaSuccess) {
-            basalt::log::error("basalt generate", "reading mixed back failed");
-            return 1;
+        const bool have_head = c.mixed != nullptr && c.mixed_rows > 0;
+        std::vector<float> mx;
+        const float* src = ss.block.mixed;
+        size_t rows = 1;
+        if (have_head) {
+            src = c.mixed;
+            rows = c.mixed_rows;
+        } else {
+            mx.resize((size_t) g.n_embd);
+            if (basalt::core::device_copy(mx.data(), ss.block.mixed, mx.size() * sizeof(float), cudaMemcpyDeviceToHost) !=
+                cudaSuccess) {
+                basalt::log::error("basalt generate", "reading mixed back failed");
+                return 1;
+            }
+            src = mx.data();
         }
         std::FILE* mf = std::fopen(o.dump_mixed.c_str(), "wb");
         if (mf == nullptr) {
             basalt::log::error("basalt generate", "cannot write %s", o.dump_mixed.c_str());
             return 1;
         }
-        std::fwrite(mx.data(), sizeof(float), mx.size(), mf);
+        const size_t n = rows * (size_t) g.n_embd;
+        std::fwrite(src, sizeof(float), n, mf);
         std::fclose(mf);
         double s2 = 0, mag = 0;
-        for (float v : mx) { s2 += (double) v * (double) v; mag += std::fabs((double) v); }
-        std::printf("%-24s %s (n_embd %lld, rms %.5g, mean|.| %.5g)\n", "mixed dumped", o.dump_mixed.c_str(),
-                    (long long) g.n_embd, std::sqrt(s2 / (double) mx.size()), mag / (double) mx.size());
+        for (size_t i = 0; i < n; ++i) { s2 += (double) src[i] * (double) src[i]; mag += std::fabs((double) src[i]); }
+        std::printf("%-24s %s (%zu x n_embd %lld, rms %.5g, mean|.| %.5g)\n", "mixed dumped", o.dump_mixed.c_str(),
+                    rows, (long long) g.n_embd, std::sqrt(s2 / (double) n), mag / (double) n);
     }
 
     // ---- the residual, for bisecting the head against the layers (see `dump_residual`'s note)

@@ -418,6 +418,8 @@ public:
     /// The user pointer next_stage()'s pool calls get.
     void* next_user() const { return next_user_; }
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// The head's input of the last window: `last_t_` rows of n_embd floats (the rows the head quantized and read).
+    const float* head_mixed() const { return head_mixed_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.

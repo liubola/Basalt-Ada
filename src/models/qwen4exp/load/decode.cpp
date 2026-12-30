@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "context.hpp"
 #include <memory>
 
@@ -50,6 +51,8 @@ int decode(Context& context) {
     auto& spec_pos = *context.spec_pos;
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> routing(nullptr, std::fclose);
     int64_t route_records = 0;
+    // --dump-mixed in the verify-window path: the committed rows of each window's head input (v_.head_mixed_), in order.
+    std::vector<float> dumped_head;
 
     // ================================ SPECULATIVE DECODING ================================
     //
@@ -313,6 +316,16 @@ int decode(Context& context) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (!o.dump_mixed.empty() && ver.head_mixed() != nullptr) {
+                const size_t old_n = dumped_head.size();
+                dumped_head.resize(old_n + (size_t) (a + 1) * (size_t) g.n_embd);
+                if (basalt::core::device_copy(dumped_head.data() + old_n, ver.head_mixed(),
+                                              (size_t) (a + 1) * (size_t) g.n_embd * sizeof(float),
+                                              cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    basalt::log::error("basalt generate", "reading the head input back failed");
+                    return 1;
+                }
+            }
             if (first_window) {
                 first_window = false;
                 ttft_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_start).count();
@@ -406,7 +419,11 @@ int decode(Context& context) {
     if (o.stage_timing) basalt::core::stage_timing_report(g.n_layers);
 
     const double decode_ms = cli::print_generation(o, produced, n_prompt, total_ms, prefill_ms, ttft_ms);
-    if (const int rc = basalt::models::qwen4exp::measure::write_host_dumps({&o, &g, &ss}, err); rc != 0) return rc;
+    if (const int rc = basalt::models::qwen4exp::measure::write_host_dumps(
+            {&o, &g, &ss, dumped_head.empty() ? nullptr : dumped_head.data(),
+             dumped_head.empty() ? 0 : dumped_head.size() / (size_t) g.n_embd}, err);
+        rc != 0)
+        return rc;
 
     cli::print_stats({
         .o = o, .g = g, .drive = drive,

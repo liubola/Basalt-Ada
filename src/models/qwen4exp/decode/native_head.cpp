@@ -8,6 +8,10 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/models/qwen4exp/kernels/pruned_head.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/core/diag.hpp"
+#include <chrono>
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/platform/memory.hpp"
@@ -22,6 +26,8 @@
 namespace basalt::core {
 
 NativeHead::~NativeHead() {
+    if (pruned_) cudaFree(pruned_);
+    if (pruned_ws_) cudaFree(pruned_ws_);
     if (i8p_) cudaFree(i8p_);
     if (vproxy_) cudaFree(vproxy_);
     if (scratch_) cudaFree(scratch_);
@@ -183,6 +189,46 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
 
 bool NativeHead::finish(std::string& err) {
     if (!loaded()) return true;
+    if (i8p_ != nullptr) {
+        // --exp pruned_head=<c>: the seppia pruned-head index built from the raw int8 rows once, before the rows are
+        // rewritten into bit planes below. On any failure the head stays dense (the query falls back on pruned()==null).
+        const double pruned_c = basalt::core::exp_flag("pruned_head", 0.0);
+        if (pruned_c > 0.0 && pruned_ == nullptr) {
+            const int rows = (int) n_out_;
+            const size_t idx_bytes = basalt::kernels::pruned_head_index_bytes(rows, n_in_);
+            const size_t ws_bytes = basalt::kernels::pruned_head_scratch_bytes(rows, n_in_);
+            void* pidx = nullptr;
+            void* pws = nullptr;
+            bool ok = idx_bytes > 0 && ws_bytes > 0 && cudaMalloc(&pidx, idx_bytes) == cudaSuccess &&
+                      cudaMalloc(&pws, ws_bytes) == cudaSuccess;
+            if (!ok) {
+                if (pidx) cudaFree(pidx);
+                if (pws) cudaFree(pws);
+                pidx = pws = nullptr;
+                (void) cudaGetLastError();
+                basalt::log::warn("basalt", "pruned head: no room for the index (%.1f MiB) or scratch (%.1f MiB); dense head",
+                                  (double) idx_bytes / 1048576.0, (double) ws_bytes / 1048576.0);
+            } else {
+                const int8_t* codes = static_cast<const int8_t*>(i8p_);
+                const float* scales = basalt::prefill::i8::plane_scales(i8p_, n_out_, n_in_);
+                const auto t0 = std::chrono::steady_clock::now();
+                basalt::kernels::pruned_head_build(pidx, codes, scales, rows, n_in_, nullptr);
+                const cudaError_t es = cudaDeviceSynchronize();
+                if (es != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    cudaFree(pidx);
+                    cudaFree(pws);
+                    basalt::log::warn("basalt", "pruned head: index build failed (%s); dense head", cudaGetErrorString(es));
+                } else {
+                    pruned_ = pidx;
+                    pruned_ws_ = pws;
+                    basalt::log::info("basalt", "pruned head: %.1f MiB index (c %.3g), built in %.2f s",
+                                      (double) idx_bytes / 1048576.0, pruned_c,
+                                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                }
+            }
+        }
+    }
     if (i8p_ != nullptr) {   // the int8 rows as bit planes, in place: every kernel of this head reads them
         basalt::kernels::i8p_pack(i8p_, n_in_, n_out_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) {
