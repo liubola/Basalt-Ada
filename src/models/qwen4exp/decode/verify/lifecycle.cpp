@@ -38,6 +38,9 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/kernels/l2_hints.cuh"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include <cstring>
+#include <vector>
 #include <algorithm>
 #include <cmath>
 #include <mutex>
@@ -191,6 +194,9 @@ Verifier::~Verifier() {
     if (ev_opt_) cudaEventDestroy(ev_opt_);
     if (fence_ev_) cudaEventDestroy(fence_ev_);
     if (prof_) cudaFree(prof_);
+    for (void* p : q2_qkv_fused_)
+        if (p) cudaFree(p);
+    q2_qkv_fused_.clear();
     if (link_st_) cudaFree(link_st_);
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
@@ -228,6 +234,9 @@ void Verifier::give_back() {
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    for (void* p : q2_qkv_fused_)
+        if (p) cudaFree(p);
+    q2_qkv_fused_.clear();
 }
 
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
@@ -631,7 +640,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     {
         int least = 0, greatest = 0;
         bool qok = cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess;
-        for (auto& q : qs_) qok = qok && cudaStreamCreateWithPriority(&q, cudaStreamNonBlocking, greatest) == cudaSuccess;
+        const int q2_prio = (int) basalt::core::exp_flag("qsa2_prio", 0);
+        for (int qi = 0; qi < 3; ++qi) {
+            const int pr = (qi == 0 && q2_prio == 1) ? least : greatest;
+            qok = qok && cudaStreamCreateWithPriority(&qs_[qi], cudaStreamNonBlocking, pr) == cudaSuccess;
+        }
         for (auto& e : qev_) qok = qok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
         if (!qok) { err = "verify: QSA branch stream create failed"; return false; }
     }
@@ -693,6 +706,110 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         route_done_ = nullptr;
     }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
+    // --exp qsa2_fuse_qkv=1: pack each QSA layer's q/k/v int8-row weights into one [q;k;v] block for a single launch
+    q2_qkv_fused_.clear();
+    if (exp_flag("qsa2_fuse_qkv", 0) != 0) {
+        q2_qkv_fused_.assign((size_t) g.n_layers, nullptr);
+        const int64_t nq = g.n_head * 2 * g.head_dim, nk = g.n_head_kv * g.head_dim, nv = nk;
+        if (g.n_embd == 2048 && nq > 0 && nk > 0 && nq % 16 == 0 && nk % 16 == 0) {
+            const size_t K = (size_t) g.n_embd, ntot = (size_t) (nq + nk + nv);
+            for (int64_t l = lb_; l < le_; ++l) {
+                if (!is_qsa_layer(g, l)) continue;
+                LayerView lv(wt, l);
+                const WeightRef *wq = lv.get("attn_q.weight"), *wk = lv.get("attn_k.weight"),
+                                *wv = lv.get("attn_v.weight");
+                if (!wq || !wk || !wv || wq->native_data == nullptr || wk->native_data == nullptr || wv->native_data == nullptr)
+                    continue;
+                if (wq->native_type != basalt::kernels::kNativeI8Row || wk->native_type != basalt::kernels::kNativeI8Row ||
+                    wv->native_type != basalt::kernels::kNativeI8Row)
+                    continue;
+                const size_t bytes = ntot * K + ntot * sizeof(float);
+                void* p = nullptr;
+                if (cudaMalloc(&p, bytes) != cudaSuccess) {
+                    basalt::log::warn("basalt qsa2", "fused QKV allocation failed at layer %lld; fused path off", (long long) l);
+                    cudaGetLastError();
+                    break;
+                }
+                uint8_t* b = (uint8_t*) p;
+                const uint8_t* sq = (const uint8_t*) wq->native_data;
+                const uint8_t* sk = (const uint8_t*) wk->native_data;
+                const uint8_t* sv = (const uint8_t*) wv->native_data;
+                bool ok = cudaMemcpy(b, sq, (size_t) nq * K, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                          cudaMemcpy(b + (size_t) nq * K, sk, (size_t) nk * K, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                          cudaMemcpy(b + (size_t) (nq + nk) * K, sv, (size_t) nv * K, cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                          cudaMemcpy(b + ntot * K, sq + (size_t) nq * K, (size_t) nq * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                          cudaMemcpy(b + ntot * K + (size_t) nq * sizeof(float), sk + (size_t) nk * K, (size_t) nk * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess &&
+                          cudaMemcpy(b + ntot * K + (size_t) (nq + nk) * sizeof(float), sv + (size_t) nv * K,
+                                     (size_t) nv * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess;
+                if (!ok) { cudaGetLastError(); cudaFree(p); break; }
+                q2_qkv_fused_[(size_t) l] = p;
+            }
+        }
+        // one-time bitwise check on the first packed layer: real weights, synthetic valid q8_1 rows, 3 columns
+        int64_t lchk = -1;
+        for (int64_t l = lb_; l < le_ && lchk < 0; ++l)
+            if (q2_qkv_fused_[(size_t) l] != nullptr) lchk = l;
+        if (lchk >= 0) {
+            LayerView lv(wt, lchk);
+            const WeightRef *wq = lv.get("attn_q.weight"), *wk = lv.get("attn_k.weight"), *wv = lv.get("attn_v.weight");
+            const int nchk = 3;
+            const size_t K = (size_t) g.n_embd, xb = (size_t) nchk * (K / 32) * 36;
+            std::vector<uint8_t> hx(xb);
+            uint32_t rng = 12345u;
+            for (size_t t = 0; t < (size_t) nchk; ++t)
+                for (size_t bl = 0; bl < K / 32; ++bl) {
+                    uint8_t* q = hx.data() + (t * (K / 32) + bl) * 36;
+                    q[0] = 0x00; q[1] = 0x3C;
+                    q[2] = 0; q[3] = 0;
+                    for (int j = 4; j < 36; ++j) { rng = rng * 1664525u + 1013904223u; q[j] = (uint8_t) (rng >> 24); }
+                }
+            uint8_t* dx = nullptr;
+            float *yq0 = nullptr, *yk0 = nullptr, *yv0 = nullptr, *yq1 = nullptr, *yk1 = nullptr, *yv1 = nullptr;
+            const size_t sq = (size_t) nchk * (size_t) nq * 4, sk = (size_t) nchk * (size_t) nk * 4,
+                         sv = (size_t) nchk * (size_t) nv * 4;
+            cudaStream_t s = nullptr;
+            const bool alloc_ok = cudaMalloc((void**) &dx, xb) == cudaSuccess &&
+                                  cudaMalloc((void**) &yq0, sq) == cudaSuccess && cudaMalloc((void**) &yk0, sk) == cudaSuccess &&
+                                  cudaMalloc((void**) &yv0, sv) == cudaSuccess && cudaMalloc((void**) &yq1, sq) == cudaSuccess &&
+                                  cudaMalloc((void**) &yk1, sk) == cudaSuccess && cudaMalloc((void**) &yv1, sv) == cudaSuccess &&
+                                  cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) == cudaSuccess &&
+                                  cudaMemcpy(dx, hx.data(), xb, cudaMemcpyHostToDevice) == cudaSuccess;
+            bool same = false;
+            if (alloc_ok) {
+                basalt::kernels::dense_sk(wq->native_data, yq0, (int) nq, nullptr, nullptr, 0, dx, (int) K, nchk, s);
+                basalt::kernels::dense_sk(wk->native_data, yk0, (int) nk, wv->native_data, yv0, (int) nv, dx, (int) K, nchk, s);
+                basalt::kernels::dense_sk_qkv(q2_qkv_fused_[(size_t) lchk], yq1, yk1, yv1, (int) nq, (int) nk, (int) nv, dx,
+                                              (int) K, nchk, 0, s);
+                same = cudaStreamSynchronize(s) == cudaSuccess;
+                std::vector<float> ha, hb;
+                auto cmp = [&](float* r, float* f, size_t bytes) {
+                    ha.resize(bytes / 4); hb.resize(bytes / 4);
+                    if (cudaMemcpy(ha.data(), r, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        cudaMemcpy(hb.data(), f, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                    return std::memcmp(ha.data(), hb.data(), bytes) == 0;
+                };
+                same = same && cmp(yq0, yq1, sq) && cmp(yk0, yk1, sk) && cmp(yv0, yv1, sv);
+                if (same)
+                    basalt::log::info("basalt qsa2", "fused QKV bitwise check passed (layer %lld q %lld k %lld v %lld, ncols %d)",
+                                      (long long) lchk, (long long) nq, (long long) nk, (long long) nv, nchk);
+                else {
+                    basalt::log::warn("basalt qsa2", "fused QKV bitwise check FAILED (layer %lld): fused path disabled", (long long) lchk);
+                    for (int64_t l = lb_; l < le_; ++l)
+                        if (q2_qkv_fused_[(size_t) l] != nullptr) { cudaFree(q2_qkv_fused_[(size_t) l]); q2_qkv_fused_[(size_t) l] = nullptr; }
+                }
+            } else {
+                cudaGetLastError();
+                basalt::log::warn("basalt qsa2", "fused QKV check allocation failed: fused path disabled");
+                for (int64_t l = lb_; l < le_; ++l)
+                    if (q2_qkv_fused_[(size_t) l] != nullptr) { cudaFree(q2_qkv_fused_[(size_t) l]); q2_qkv_fused_[(size_t) l] = nullptr; }
+            }
+            if (dx) cudaFree(dx);
+            if (yq0) cudaFree(yq0); if (yk0) cudaFree(yk0); if (yv0) cudaFree(yv0);
+            if (yq1) cudaFree(yq1); if (yk1) cudaFree(yk1); if (yv1) cudaFree(yv1);
+            if (s) cudaStreamDestroy(s);
+        }
+    }
+    qsa2_stamps_init();
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")

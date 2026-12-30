@@ -260,6 +260,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         if (!ar_plan_intact(err)) return false;
         if (prof_on_) collect_profile();
+        qsa2_stamps_drain();
         ++windows;
         ++tp_peer_->windows;
         for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
@@ -382,6 +383,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     if (fold_ != nullptr && !fold_window_check(err)) return false;   // check mode: a difference fails the window
     fold_end.ok = true;
     if (prof_on_) collect_profile();
+    qsa2_stamps_drain();
     ++windows;
     if (le_ >= g.n_layers) {
         for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];

@@ -1,4 +1,5 @@
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
@@ -399,7 +400,7 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_pair_x2048_kernel(const 
 template <int BLOCK_SIZE, int NT, int R>
 __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
                                          float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
-                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
+                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok, int opt) {
     const int t = threadIdx.x;
     const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
     x += (size_t) k0 * ldx;
@@ -417,9 +418,17 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     uint32_t first_weight[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        first_weight[r] = t < npairs ? wr[r][t] : 0u;
-        for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+        first_weight[r] = t < npairs ? (opt >= 3 ? __ldg(wr[r] + t) : wr[r][t]) : 0u;
+        if (opt == 0 || opt == 3) {
+            for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+        } else if (opt == 2 || opt == 4) {
+            // one thread per 128-byte line of each following step
+            if (t < 8) {
+                for (int pair = BLOCK_SIZE + t * 32; pair < npairs; pair += BLOCK_SIZE)
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+            }
+        }
     }
     pdl_wait();
     float acc[R][NT];
@@ -435,7 +444,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (r0 + r >= n_out) break;
-            const uint32_t weight = pair == t ? first_weight[r] : wr[r][pair];
+            const uint32_t weight = pair == t ? first_weight[r] : (opt >= 3 ? __ldg(wr[r] + pair) : wr[r][pair]);
             const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
@@ -764,6 +773,7 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
     const cudaStream_t st = (cudaStream_t) stream;
     if (mmvf_xs(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_in, n_tok, st)) return;
     const int n_out = (int) (n0 + n1);
+    static const int idx_opt = (int) basalt::core::exp_flag("qsa2_idx_opt", 0);   // 1 no prefetch, 2 sparse, 3 __ldg, 4 both
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     if (tiles >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
         const int64_t wave = 2 * (int64_t) sm_count();
@@ -794,7 +804,7 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
     const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
 #define MMVF_P(N, NT, R) launch_pdl(bf16_f32_mmvf_pair_kernel<N, NT, R>, grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
-                                    w1, y1, ldy1, n1i, ni, n_tok)
+                                    w1, y1, ldy1, n1i, ni, n_tok, idx_opt)
 #define MMVF_PR(N, NT) \
     if (rows == 4) MMVF_P(N, NT, 4); \
     else if (rows == 2) MMVF_P(N, NT, 2); \

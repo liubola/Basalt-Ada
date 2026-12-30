@@ -691,6 +691,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
     gm.mark(0);
     if (prof_on_) collect_profile();   // the window's GPU stage stamps
+    qsa2_stamps_drain();
     gm.mark(1);
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to

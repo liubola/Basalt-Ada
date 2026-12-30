@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/log.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -20,13 +21,131 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include <algorithm>
+#include <cstring>
 
 namespace basalt::core {
 using namespace verify_detail;
 
+namespace {
+// QSA-2 probe (--exp qsa2_stamps=1): per-QSA-layer %globaltimer stamps on the layer's streams.  The ring is mapped host
+// memory, so the drain after a finished window reads it without a copy; slots are zeroed after each window.
+constexpr int kQ2StampLayers = 64, kQ2StampSlots = 16;
+unsigned long long* g_q2_st_h = nullptr;
+unsigned long long* g_q2_st_d = nullptr;
+bool g_q2_st_on = false;
+double g_q2_v[24] = {};
+long long g_q2_n = 0, g_q2_ni = 0, g_q2_nk = 0;
+int g_q2_windows = 0;
+int g_q2_last_batch = -1;
+}  // namespace
+
+void qsa2_stamps_init() {
+    static const bool want = basalt::core::exp_flag("qsa2_stamps", 0) != 0;
+    if (!want || g_q2_st_h != nullptr) return;
+    const size_t bytes = (size_t) kQ2StampLayers * kQ2StampSlots * 8;
+    if (cudaHostAlloc((void**) &g_q2_st_h, bytes, cudaHostAllocMapped) != cudaSuccess) {
+        cudaGetLastError();
+        g_q2_st_h = nullptr;
+        return;
+    }
+    std::memset(g_q2_st_h, 0, bytes);
+    if (cudaHostGetDevicePointer((void**) &g_q2_st_d, g_q2_st_h, 0) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFreeHost(g_q2_st_h);
+        g_q2_st_h = nullptr;
+        g_q2_st_d = nullptr;
+        return;
+    }
+    g_q2_st_on = true;
+    basalt::log::info("basalt qsa2", "stamps init want=%d on=%d", (int) want, (int) g_q2_st_on);
+}
+
+void qsa2_stamps_drain() {
+    if (!g_q2_st_on) return;
+    static bool once = false;
+    if (!once) {
+        once = true;
+        const unsigned long long* r3 = g_q2_st_h + (size_t) 3 * kQ2StampSlots;
+        basalt::log::info("basalt qsa2", "first drain l3 slots: %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f",
+                          (double) r3[0], (double) r3[1], (double) r3[2], (double) r3[3], (double) r3[4], (double) r3[5],
+                          (double) r3[6], (double) r3[7], (double) r3[8], (double) r3[9], (double) r3[10], (double) r3[11],
+                          (double) r3[12]);
+    }
+    const auto rd = [](const unsigned long long* p) { return (double) *(const volatile unsigned long long*) p; };
+    double* v = g_q2_v;
+    bool any = false;
+    for (int l = 0; l < kQ2StampLayers; ++l) {
+        const unsigned long long* r = g_q2_st_h + (size_t) l * kQ2StampSlots;
+        const double s0 = rd(r + 0), s1 = rd(r + 1), s2 = rd(r + 2), s3 = rd(r + 3), s4 = rd(r + 4);
+        const double s5 = rd(r + 5), s6 = rd(r + 6), s7 = rd(r + 7), s8 = rd(r + 8), s9 = rd(r + 9);
+        const double s10 = rd(r + 10), s11 = rd(r + 11), s12 = rd(r + 12);
+        if (s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0) continue;
+        any = true;
+        const double qs = s1, qe = s2;
+        v[0] += qs - s0;                                     // t0 -> q-proj launch boundary
+        v[1] += qe - qs;                                     // q-proj
+        v[2] += s3 - qe;                                     // q post
+        v[3] += s4 - s3;                                     // join wait after q post
+        v[20] += s4 - s0;                                    // t0 -> join
+        ++g_q2_n;
+        if (s5 != 0 && s9 != 0) {
+            const double is = s5, ie = s9, ispan = ie - is;
+            v[4] += s6 - s5;                                 // idx gemv pair
+            v[5] += s7 - s6;                                 // idx post
+            v[6] += s8 - s7;                                 // scores
+            v[7] += s9 - s8;                                 // topk
+            v[8] += ispan;                                   // idx span
+            v[9] += std::max(0.0, std::min(qs - is, ispan));    // idx before q-proj starts
+            v[10] += std::max(0.0, std::min(qe, ie) - std::max(qs, is));   // idx overlapping q-proj
+            v[11] += std::max(0.0, std::min(ie - qe, ispan));   // idx after q-proj ends
+            v[12] += ie - qe;                                // idx end - q end (signed)
+            ++g_q2_ni;
+        }
+        if (s10 != 0 && s11 != 0 && s12 != 0) {
+            const double ks = s10, ke = s12, kspan = ke - ks;
+            v[13] += s11 - s10;                              // kv projection (fused: wait for it)
+            v[14] += s12 - s11;                              // kv post
+            v[15] += kspan;                                  // kv span
+            v[16] += std::max(0.0, std::min(qs - ks, kspan));
+            v[17] += std::max(0.0, std::min(qe, ke) - std::max(qs, ks));
+            v[18] += std::max(0.0, std::min(ke - qe, kspan));
+            v[19] += ke - qe;
+            ++g_q2_nk;
+        }
+    }
+    std::memset(g_q2_st_h, 0, (size_t) kQ2StampLayers * kQ2StampSlots * 8);
+    if (!any) return;
+    if (++g_q2_windows < 8) return;
+    const double iq = 1.0 / (double) g_q2_n, ii = g_q2_ni > 0 ? 1.0 / (double) g_q2_ni : 0.0,
+                 ik = g_q2_nk > 0 ? 1.0 / (double) g_q2_nk : 0.0;
+    basalt::log::info("basalt qsa2",
+                      "stamps n=%lld ni=%lld nk=%lld batch=%d | qstart %.2f qproj %.2f qpost %.2f joinwait %.2f | idx gemv %.2f "
+                      "post %.2f scores %.2f topk %.2f span %.2f pre %.2f ovl %.2f after %.2f end-qend %.2f | kv proj %.2f "
+                      "post %.2f span %.2f pre %.2f ovl %.2f after %.2f end-qend %.2f | t0->join %.2f (us/layer)",
+                      (long long) g_q2_n, (long long) g_q2_ni, (long long) g_q2_nk, g_q2_last_batch, v[0] * iq, v[1] * iq, v[2] * iq,
+                      v[3] * iq, v[4] * ii, v[5] * ii, v[6] * ii, v[7] * ii, v[8] * ii, v[9] * ii, v[10] * ii, v[11] * ii,
+                      v[12] * ii, v[13] * ik, v[14] * ik, v[15] * ik, v[16] * ik, v[17] * ik, v[18] * ik, v[19] * ik,
+                      v[20] * iq);
+    for (double& x : g_q2_v) x = 0;
+    g_q2_n = g_q2_ni = g_q2_nk = 0;
+    g_q2_windows = 0;
+}
+
 bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) {
     using namespace basalt::kernels;
     using basalt::models::qwen4exp::Proj;
+    static const int q2_stamps = (int) basalt::core::exp_flag("qsa2_stamps", 0);
+    static const int q2_qocc = (int) basalt::core::exp_flag("qsa2_qocc", 0);
+    static const int q2_fuse = (int) basalt::core::exp_flag("qsa2_fuse_qkv", 0);
+    static const int skip_probe = (int) basalt::core::exp_flag("skip_probe", 0);
+    static const int skip_qsa_mask = (int) basalt::core::exp_flag("skip_qsa_mask", 0);   // 1 q-proj, 2 indexer branch, 4 K/V projection
+    g_q2_last_batch = v_.batch_rec_ ? 1 : 0;
+    const bool q2_st = q2_stamps != 0 && g_q2_st_d != nullptr;
+    const bool skattn = (skip_qsa_mask & 512) != 0;
+    const auto q2_stamp = [&](int slot, cudaStream_t st) {
+        if (q2_st) basalt::kernels::gpu_stamp(g_q2_st_d, (int) l * kQ2StampSlots + slot, (void*) st);
+    };
     const int n = T;
     float* xm = v_.mixed_;
     // ======================= QSA =======================
@@ -95,6 +214,12 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // attention chunks
     const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && (N == 2560 || N == 2048) &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n);
+    const bool q2_fused = q2_fuse != 0 && qsaf_wide && !qhalf && !touched(l, Proj::Q) &&
+                          !touched(l, Proj::K) && !touched(l, Proj::V) && (size_t) l < v_.q2_qkv_fused_.size() &&
+                          v_.q2_qkv_fused_[(size_t) l] != nullptr && wq->native_type == kNativeI8Row &&
+                          wk->native_type == kNativeI8Row && wv->native_type == kNativeI8Row &&
+                          dense_sk_qkv_supported((int) N, n, (int) (NH * 2 * HD), (int) (NKV * HD), (int) (NKV * HD),
+                                                 v_.q2_qkv_fused_[(size_t) l], v_.xq_);
     // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
     // both posts' indexer halves in one, then the scores and the top-k, each launch after its predecessor. A batch
     // window: the indexer query and its post on V's branch before V (which only the attention waits for), the indexer
@@ -106,93 +231,163 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             PdlScope ps(pdl);   // after the hc read
             if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         }
+        q2_stamp(0, cs);
         // the key and value projections side by side in one launch, where no adapter adds its rows behind either
         const bool kv_pair = !v_.batch_rec_ && !touched(l, Proj::K) && !touched(l, Proj::V) &&
                              wk->native_type == kNativeI8Row && wv->native_type == kNativeI8Row &&
                              dense_sk_supported((int) N, n, (int) (NKV * HD), (int) (NKV * HD), wk->native_data, wv->native_data,
                                                 v_.xq_);
+        const bool q2_qstream = q2_qocc == 6 && !qhalf && !q2_fused && !v_.batch_rec_;
+        const int sm = skip_qsa_mask;
+        const bool skq = skip_probe == 6 || (sm & 1);
+        const bool skkv = skip_probe == 15 || (sm & 4);
+        const bool skidx = skip_probe == 7 || (sm & 2);
+        const bool skgemv = skidx || (sm & 8);
+        const bool skipost = skidx || (sm & 16);
+        const bool skscore = skidx || (sm & 32);
+        const bool sktopk = skidx || (sm & 64);
+        const bool skqpost = (sm & 128) != 0;
+        const bool skkvpost = (sm & 256) != 0;
         cudaEventRecord(v_.qev_[0], cs);
         cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
-        if (!kv_pair) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
+        if (!kv_pair || q2_qstream) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
         cudaStreamWaitEvent(v_.qs_[2], v_.qev_[0], 0);
         if (v_.batch_rec_) {
-            {
-                PdlScope pz(pdl, true);
-                bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
-                                          IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+            if (!skidx) {
+                {
+                    PdlScope pz(pdl, true);
+                    bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+                                              IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+                }
+                {
+                    QsaDecQPost qi2 = q_post_args();
+                    qi2.part = 2;
+                    qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
+                }
+                cudaEventRecord(v_.qev_[4], v_.qs_[1]);
+                q2_stamp(5, v_.qs_[2]);
+                {
+                    PdlScope pz(pdl, true);
+                    bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
+                                              n, v_.qs_[2]);
+                }
+                q2_stamp(6, v_.qs_[2]);
+                {
+                    QsaDecKvPost ia = kv_post_args();
+                    ia.part = 2;
+                    kv_post(ia, v_.qs_[2]);
+                }
+                q2_stamp(7, v_.qs_[2]);
+                cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
+                qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+                q2_stamp(8, v_.qs_[2]);
+                qsa_block_topk_ex(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2], -1, v_.topk_part_,
+                                  v_.topk_part_b_);
+                q2_stamp(9, v_.qs_[2]);
             }
-            {
-                QsaDecQPost qi2 = q_post_args();
-                qi2.part = 2;
-                qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
-            }
-            cudaEventRecord(v_.qev_[4], v_.qs_[1]);
-            {
-                PdlScope pz(pdl, true);
-                bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
-                                          n, v_.qs_[2]);
-            }
-            {
-                QsaDecKvPost ia = kv_post_args();
-                ia.part = 2;
-                kv_post(ia, v_.qs_[2]);
-            }
-            cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
-            qsa_block_topk_ex(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2], -1, v_.topk_part_,
-                              v_.topk_part_b_);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
-            bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
-                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
-            qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
-            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
-                             s, v_.scores_, v_.qs_[2], -1, true);
-            qsa_block_topk_ex(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2], -1, v_.topk_part_,
-                              v_.topk_part_b_);
+            q2_stamp(5, v_.qs_[2]);
+            if (!skgemv)
+                bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
+                                         (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
+            q2_stamp(6, v_.qs_[2]);
+            const bool q2_delay = q2_qocc >= 3 && q2_qocc <= 5 && kv_pair && !qhalf && !q2_fused && !v_.batch_rec_;
+            if (q2_delay && q2_qocc == 3) cudaEventRecord(v_.qev_[1], v_.qs_[2]);
+            if (!skipost) qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
+            q2_stamp(7, v_.qs_[2]);
+            if (q2_delay && q2_qocc == 4) cudaEventRecord(v_.qev_[1], v_.qs_[2]);
+            if (!skscore)
+                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                                 s, v_.scores_, v_.qs_[2], -1, true);
+            q2_stamp(8, v_.qs_[2]);
+            if (!sktopk)
+                qsa_block_topk_ex(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2], -1, v_.topk_part_,
+                                  v_.topk_part_b_);
+            q2_stamp(9, v_.qs_[2]);
+            if (q2_delay && q2_qocc == 5) cudaEventRecord(v_.qev_[1], v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
-        if (kv_pair) {   // both in one launch
-            PdlScope pz(pdl, true);
-            dense_sk(wk->native_data, v_.kcur_, (int) (NKV * HD), wv->native_data, v_.vcur_, (int) (NKV * HD), v_.xq_, (int) N, n,
-                     v_.qs_[0]);
+        if (!q2_fused) {
+            q2_stamp(10, v_.qs_[0]);
+            if (kv_pair) {   // both in one launch
+                PdlScope pz(pdl, true);
+                if (!skkv)
+                    dense_sk(wk->native_data, v_.kcur_, (int) (NKV * HD), wv->native_data, v_.vcur_, (int) (NKV * HD), v_.xq_, (int) N, n,
+                             v_.qs_[0]);
+            } else {
+                {
+                    PdlScope pz(pdl, true);
+                    if (!skkv)
+                        if (!dense_proj_weight(32, *wv, v_.xq_, xm, v_.vcur_, (int) N, (int) (NKV * HD), n, v_.qs_[1],
+                                               v.name("attn_v.weight"), err)) return false;
+                    adapt(l, {{Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdV, v_.qs_[1]);
+                }
+                cudaEventRecord(v_.qev_[1], v_.qs_[1]);
+                {
+                    PdlScope pz(pdl, true);
+                    if (!skkv)
+                        if (!dense_proj_weight(32, *wk, v_.xq_, xm, v_.kcur_, (int) N, (int) (NKV * HD), n, v_.qs_[0],
+                                               v.name("attn_k.weight"), err)) return false;
+                    adapt(l, {{Proj::K, v_.kcur_, NKV * HD}}, xm, N, kAdK, v_.qs_[0]);
+                }
+                cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
+            }
+            q2_stamp(11, v_.qs_[0]);
+            if (!skkvpost) {
+                QsaDecKvPost ka = kv_post_args();
+                ka.part = 1;
+                kv_post(ka, v_.qs_[0]);
+            }
+            q2_stamp(12, v_.qs_[0]);
+            cudaEventRecord(v_.qev_[3], v_.qs_[0]);
+        }
+        cudaStream_t qst = q2_qstream ? v_.qs_[1] : cs;
+        const bool q2_delay = q2_qocc >= 3 && q2_qocc <= 5 && kv_pair && !qhalf && !q2_fused && !v_.batch_rec_;
+        if (q2_delay) cudaStreamWaitEvent(cs, v_.qev_[1], 0);
+        q2_stamp(1, qst);
+        if (q2_fused) {
+            if (!skq)
+                dense_sk_qkv(v_.q2_qkv_fused_[(size_t) l], v_.qfull_, v_.kcur_, v_.vcur_, (int) (NH * 2 * HD),
+                             (int) (NKV * HD), (int) (NKV * HD), v_.xq_, (int) N, n, q2_qocc == 1 ? 14000 : 0, qst);
         } else {
-            {
-                PdlScope pz(pdl, true);
-                if (!dense_proj_weight(32, *wv, v_.xq_, xm, v_.vcur_, (int) N, (int) (NKV * HD), n, v_.qs_[1],
-                                       v.name("attn_v.weight"), err)) return false;
-                adapt(l, {{Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdV, v_.qs_[1]);
-            }
-            cudaEventRecord(v_.qev_[1], v_.qs_[1]);
-            {
-                PdlScope pz(pdl, true);
-                if (!dense_proj_weight(32, *wk, v_.xq_, xm, v_.kcur_, (int) N, (int) (NKV * HD), n, v_.qs_[0],
-                                       v.name("attn_k.weight"), err)) return false;
-                adapt(l, {{Proj::K, v_.kcur_, NKV * HD}}, xm, N, kAdK, v_.qs_[0]);
-            }
-            cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
-        }
-        {
-            QsaDecKvPost ka = kv_post_args();
-            ka.part = 1;
-            kv_post(ka, v_.qs_[0]);
-        }
-        cudaEventRecord(v_.qev_[3], v_.qs_[0]);
-        {
             PdlScope pq(pdl);   // after the q8_1 kernel
-            if (qhalf)
-                qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
-                               0, cs);
-            else
-                dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
-            adapt(l, {{Proj::Q, v_.qfull_, NH * 2 * HD}}, xm, N, kAdMain, cs);
+            if (!skq) {
+                if (qhalf)
+                    qsa_qproj_half(wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, 0,
+                                   0, qst);
+                else if (q2_qocc == 1)
+                    dense_sk_qsa_q(wq->native_data, v_.qfull_, (int) (NH * 2 * HD), v_.xq_, (int) N, n, 1, qst);
+                else
+                    dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, qst);
+            }
+            adapt(l, {{Proj::Q, v_.qfull_, NH * 2 * HD}}, xm, N, kAdMain, qst);
+        }
+        q2_stamp(2, qst);
+        if (qst != cs) {
+            cudaEventRecord(v_.qev_[4], qst);
+            cudaStreamWaitEvent(cs, v_.qev_[4], 0);
+        }
+        if (q2_fused) {
+            cudaEventRecord(v_.qev_[4], cs);
+            q2_stamp(10, v_.qs_[0]);
+            cudaStreamWaitEvent(v_.qs_[0], v_.qev_[4], 0);
+            q2_stamp(11, v_.qs_[0]);
+            if (!skkvpost) {
+                QsaDecKvPost ka = kv_post_args();
+                ka.part = 1;
+                kv_post(ka, v_.qs_[0]);
+            }
+            q2_stamp(12, v_.qs_[0]);
+            cudaEventRecord(v_.qev_[3], v_.qs_[0]);
         }
         for (int i = 7; i <= 9; ++i) stamp(cur_step, i);
-        {
+        if (!skqpost) {
             QsaDecQPost qp1 = q_post_args();
             qp1.part = 1;
             qsa_dec_q_post(qp1, n, s, rope_scaling(), cs);
         }
+        q2_stamp(3, cs);
         if (qhalf) {   // the gate rows on the K branch, its appends done; the merge waits for them
             cudaEventRecord(v_.qev_[0], cs);
             cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
@@ -205,6 +400,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         cudaStreamWaitEvent(cs, v_.qev_[3], 0);
         cudaStreamWaitEvent(cs, v_.qev_[2], 0);
+        q2_stamp(4, cs);
     } else {
     {
         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
@@ -370,14 +566,16 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
-    if (chunk_attn)
-        qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
-                     v_.attn_scratch_, v_.attn_, n, cs,
-                     gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr, st.kv_rot);
-    else
-    qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
-                          s, v_.attn_scratch_, v_.attn_, n, cs);
+    if (!skattn) {
+        if (chunk_attn)
+            qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
+                         v_.attn_scratch_, v_.attn_, n, cs,
+                         gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
+                         attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr, st.kv_rot);
+        else
+        qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
+                              s, v_.attn_scratch_, v_.attn_, n, cs);
+    }
     }
     stamp(cur_step, 13);
     if ((st.kv_rot || st.kv_hybrid) && !chunk_attn && !gated_merge) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H

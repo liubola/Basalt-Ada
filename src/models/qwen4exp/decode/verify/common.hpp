@@ -114,3 +114,9 @@ bool dense_proj_weight(int bit, const WeightRef& w, const void* xq, const float*
 double card_bandwidth(int dev);
 
 }  // namespace basalt::core::verify_detail
+
+namespace basalt::core {
+// --exp qsa2_stamps=1: per-QSA-layer %globaltimer stamps on the layer's streams, mapped to host memory
+void qsa2_stamps_init();
+void qsa2_stamps_drain();
+}  // namespace basalt::core

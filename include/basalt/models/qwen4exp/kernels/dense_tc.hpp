@@ -65,6 +65,15 @@ DenseSkMmaPlan dense_sk_mma_plan(int n_in, int ncols, int n_out0, int n_out1, co
 /// (0: one CTA per 16-row tile for half 0, the gate SM share for half 1).
 void dense_sk_half(const void* w, float* y, int n_out, const void* x_q8_1, int n_in, int ncols, int half, int blocks,
                    void* stream);
+/// Fused q/k/v form of dense_sk for QSA: one launch over a packed [q; k; v] int8-row block (rows in that order, row
+/// scales after all codes), n_in = 2048, ncols 1..8, row counts multiples of 16.  Each segment's output is bitwise the
+/// same as dense_sk on that matrix alone.
+bool dense_sk_qkv_supported(int n_in, int ncols, int n_out0, int n_out1, int n_out2, const void* w,
+                           const void* x_q8_1) noexcept;
+void dense_sk_qkv(const void* w, float* y0, float* y1, float* y2, int n_out0, int n_out1, int n_out2, const void* x_q8_1,
+                  int n_in, int ncols, int pad, void* stream);
+/// QSA's q projection with an occupancy cap (mode 1: pad dynamic shared memory so one CTA fits an SM).
+void dense_sk_qsa_q(const void* w, float* y, int n_out, const void* x_q8_1, int n_in, int ncols, int mode, void* stream);
 
 /// Wide-window Q8_0 projections (dense_sk_q8.cu; past eight tokens on tensor cores): matches dense_tc's layout tree
 /// bit for bit.  w1 null: one matrix.
