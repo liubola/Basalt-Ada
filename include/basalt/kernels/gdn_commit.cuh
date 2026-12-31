@@ -168,8 +168,14 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
     }
     const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
+    if (a.l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) p.s[r] = base[r * row_stride];
+        for (int r = 0; r < RPG; ++r) p.s[r] = l2_ld_f32(base + r * row_stride, l2pol);
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) p.s[r] = base[r * row_stride];
+    }
 }
 
 // The step-commit math (gdn_step_commit_block) on registers loaded earlier (caller synchronizes between items: sk and red
@@ -205,8 +211,14 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
     }
     float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
+    if (a.l2_hints >= 1) {
+        const uint64_t l2pol = l2_state_policy();
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * row_stride] = p.s[r];
+        for (int r = 0; r < RPG; ++r) l2_st_f32(base + r * row_stride, p.s[r], l2pol);
+    } else {
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = p.s[r];
+    }
 }
 
 // The grid-stride items with the next state item's loads issued before the current item runs (n <= MAXT rows).

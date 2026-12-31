@@ -203,6 +203,8 @@ struct SoloTestRequest final : Request {
         int max_lookup_window() const { return 8; }
         void decode_state_begin() {}
         void decode_stats_begin() {}
+        bool while_decode_eligible() const { return false; }
+        Request::WhileChunk while_decode_chunk(const std::vector<int64_t>&, Clock::time_point&, bool&, double&) { return {}; }
         int draft_window() const {
             if (widx >= windows.size()) return 1;
             return (int) windows[widx].drafts.size() + 1;

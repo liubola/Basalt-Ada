@@ -17,6 +17,7 @@
 #include <atomic>
 #include <exception>
 #include <string>
+#include "basalt/kernels/l2_hints.cuh"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -74,6 +75,9 @@ bool Verifier::lazy_on() const {
 // one request's window on the one card that holds every layer and expert; newer cards start the next kernel's loads by
 // themselves, and beside experts that arrive over the link gdn_commit_lazy reads ahead
 bool Verifier::resident_read_ahead_on() const {
+    // --exp l2hints=2 streams the weights evict_first: the side branch's L2 prefetch of them measured -2..3% on the
+    // sm_89 fork decode (RB3), so it stays off while the weight hints are on; the stock path is unchanged.
+    if (basalt::kernels::l2_hints_get() >= 2) return false;
     return BASALT_CUDA_CC < 90 && ar_on() && !g_->dense() && !batch_rec_ && !prof_on_ && tp_sync_ == nullptr && alone() &&
            !basalt::kernels::loop_adapter().loaded();
 }
