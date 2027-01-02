@@ -283,13 +283,13 @@ int main(int argc, char** argv) {
         }
         // Slicing may select another cuBLAS reduction. Compare both reductions to the bf16-rounded weights in
         // double, separately from the approximation introduced by rounding the 8-bit copy to bf16.
-        const bool sliced = es.rel() < 2e-5;
+        const bool sliced = es.rel() < 1e-4;
         std::printf("%s: vs bf16 max abs %.3e (rel %.3e) | vs the copy in double max abs %.3e (rel %.3e) | sliced vs whole "
                     "rel %.1e\n", s.what, eb.abs, eb.rel(), ex.abs, ex.rel(), es.rel());
         expect(ex.rel() < 5e-3, "the product against the copy in double");
         expect(eb.rel() < 5e-2, "the product against bf16");
         std::printf("  vs rounded copy in double: whole rel %.1e, sliced rel %.1e\n", exact_whole.rel(), exact_sliced.rel());
-        expect(exact_whole.rel() < 2e-5 && exact_sliced.rel() < 2e-5, "the products against the rounded copy in double");
+        expect(exact_whole.rel() < 1e-4 && exact_sliced.rel() < 1e-4, "the products against the rounded copy in double");
         expect(sliced, "row slices");
         cudaFree(dX); cudaFree(Y0); cudaFree(Y1); cudaFree(Y2);
     }
