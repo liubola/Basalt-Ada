@@ -184,5 +184,68 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     }
 }
 
+// One rank row per CTA (256 CTAs of 128 threads): reads the row's 8 KiB weight once and the 1-token codes, and runs
+// the same per-K-segment 16-step E4M3 MMA chain as combine_stream_down's warp per segment (the row keeps its column
+// slot in the eight-row tile, so lanes 0..3 carry token 0's codes and the row's lane pair / accumulator holds the
+// value).  The 16 segment partials then accumulate in segment order with the scales combine_stream_encode wrote,
+// followed by the BF16 row scale, * .25F and SiLU; the injection dots are the segment-order sum of the partials.
+template <int Columns>
+__global__ __launch_bounds__(128) void stream_down_gemv(const std::uint8_t* codes, const float* controls,
+                                                        const std::uint8_t* down_codes, const Bf* down_scales,
+                                                        float* values, float* inject_out) {
+    static_assert(Columns == 1);
+    constexpr int K = G::kTotal, Parts = kDownParts, Rows = kDownRowsPerCta;
+    constexpr int kWeightBytes = K, kCodeBytes = Columns * K;
+    __shared__ __align__(16) std::uint8_t weights[kWeightBytes];
+    __shared__ __align__(16) std::uint8_t xcodes[kCodeBytes];
+    __shared__ float partials[Parts];
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int row = blockIdx.x;
+    const int slot = row % Rows;
+    const uint64_t l2pol = l2_first_policy();
+    for (int c = tid; c < kWeightBytes / 16; c += 128)
+        l2_cp_async16(smem_addr(weights + c * 16), down_codes + (std::size_t) row * K + c * 16, l2pol);
+    for (int c = tid; c < kCodeBytes / 16; c += 128)
+        cp_async<16, Cache::ca>(xcodes + c * 16, codes + c * 16);
+    cp_commit();
+    cp_wait<0>();
+    __syncthreads();
+    const int g = lane / 4, q = lane % 4;
+    const int out_lane = slot / 2, out_col = slot % 2;
+#pragma unroll
+    for (int pi = 0; pi < 4; ++pi) {
+        const int part = warp * 4 + pi;
+        float c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+#pragma unroll
+        for (int j = 0; j < kDownSteps; ++j) {
+            unsigned a0 = 0, a2 = 0, b0 = 0, b1 = 0;
+            const int at = part * kDownSegmentK + 32 * j;
+            if (g == 0) {
+                a0 = *reinterpret_cast<const unsigned*>(xcodes + at + 4 * q);
+                a2 = *reinterpret_cast<const unsigned*>(xcodes + at + 16 + 4 * q);
+            }
+            if (g == slot) {
+                b0 = *reinterpret_cast<const unsigned*>(weights + at + 4 * q);
+                b1 = *reinterpret_cast<const unsigned*>(weights + at + 16 + 4 * q);
+            }
+            mma_fp8_e4m3(c0, c1, c2, c3, a0, 0U, a2, 0U, b0, b1);
+        }
+        if (lane == out_lane) partials[part] = out_col ? c1 : c0;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0;
+#pragma unroll
+        for (int part = 0; part < Parts; ++part) sum = fmaf(partials[part], controls[part], sum);
+        values[row] = silu(sum * __bfloat162float(down_scales[row]) * .25F);
+    }
+    if (inject_out != nullptr && row == 0 && tid < 4) {
+        float dot = 0;
+#pragma unroll
+        for (int part = 0; part < Parts; ++part) dot += controls[Parts + part * 4 + tid];
+        inject_out[tid] = dot;
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels

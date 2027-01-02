@@ -24,4 +24,7 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream);
 /// kernel reads what the down kernel last wrote there. False when w_down or w_up has no copy.
 bool stream_kernel(const HcFusedArgs& a, bool up, void* stream);
 
+/// Sets the `hc_split` experiment gate for tests (`--exp hc_split=1` in the engine).
+void set_hc_split(bool on);
+
 }  // namespace basalt::kernels::hc_fp8_mix_internal

@@ -551,16 +551,18 @@ void bench(const Dev& d, int reps) {
 }
 
 int main_(int argc, char** argv) {
-    bool do_bench = false;
+    bool do_bench = false, hc_split = false;
     std::string dump, compare;
     int reps = 21;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench") do_bench = true;
+        else if (a == "--hc_split") hc_split = true;
         else if (a == "--dump" && i + 1 < argc) dump = argv[++i];
         else if (a == "--compare" && i + 1 < argc) compare = argv[++i];
         else if (a == "--reps" && i + 1 < argc) reps = std::max(1, std::atoi(argv[++i]));
     }
+    hi::set_hc_split(hc_split);
     int n = 0;
     cudaDeviceProp prop{};
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
@@ -754,6 +756,50 @@ int main_(int argc, char** argv) {
         std::printf("tap_bf16 across all modes/inject/T=1..%d: %zu mismatches (must be 0)\n", TM, tap_bad);
         fails += tap_bad != 0;
         CK(cudaFree(d_tap));
+    }
+    // hc_split (--exp hc_split=1) vs the default chain at T=1: every output, out of place and in place, plus the q8_1
+    // row and the BF16 tap, full bytes, from different poison on the two sides.
+    {
+        constexpr int64_t kTapLd = 5 * H, kTapSlot = 2;
+        uint16_t* d_tap = nullptr;
+        CK(cudaMalloc(&d_tap, (size_t) kTapLd * 2));
+        std::vector<uint16_t> tap_a((size_t) kTapLd), tap_b((size_t) kTapLd);
+        size_t split_bad = 0;
+        auto read_split = [&](Mode mode, bool inject, bool in_place, bool split, uint8_t poison,
+                              std::vector<uint16_t>& tap) {
+            hi::set_hc_split(split);
+            clear_outputs(d, poison);
+            CK(cudaMemset(d_tap, 0, (size_t) kTapLd * 2));
+            CK(cudaMemset(d_tap + kTapSlot * H, split ? 0xbe : 0x41, (size_t) H * 2));
+            CK(cudaDeviceSynchronize());   // the read runs on the non-blocking test stream
+            HcFusedArgs a = args(d, 1, mode, inject, 0, 0, in_place);
+            a.xq = d.xq;
+            a.tap_bf16 = d_tap + kTapSlot * H;
+            a.tap_ld = kTapLd;
+            read_route(a, 0, test_stream());
+            Out o = fetch(d, 1, in_place ? d.Rw : d.Rout);
+            tap.resize((size_t) kTapLd);
+            CK(cudaMemcpy(tap.data(), d_tap, tap.size() * 2, cudaMemcpyDeviceToHost));
+            return o;
+        };
+        for (Mode mode : {Mode::None, Mode::Block, Mode::Parts})
+            for (bool inject : {false, true})
+                for (bool in_place : {false, true}) {
+                    const Out a = read_split(mode, inject, in_place, false, 0xff, tap_a);
+                    const Out b = read_split(mode, inject, in_place, true, 0x7f, tap_b);
+                    const auto n = differ(a, b, inject);
+                    const size_t nt = tap_a != tap_b;
+                    if (n[0] + n[1] + n[2] + n[3] + nt != 0) {
+                        ++split_bad;
+                        std::printf("FAIL hc_split: mode %s inject %d in_place %d: R %zu mixed %zu inject %zu q8_1 %zu tap "
+                                    "%zu\n", mode_name(mode), inject, in_place, n[0], n[1], n[2], n[3], nt);
+                    }
+                }
+        hi::set_hc_split(hc_split);
+        CK(cudaFree(d_tap));
+        std::printf("hc_split on vs off at T=1 (3 modes x inject x in/out-of-place, R_out/mixed/inject_out/q8_1/tap): "
+                    "%zu mismatches (must be 0)\n", split_bad);
+        fails += split_bad != 0;
     }
     std::printf("against the CPU reference, worst: mixed max %.3g (limit %.0e) rms %.3g (limit %.0e), R_out %.3g (limit %.0e), "
                 "inject %.3g (limit %.0e)\n",

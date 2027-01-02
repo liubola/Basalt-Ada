@@ -19,6 +19,7 @@
 // the block output are FP32 rows (the block output may be the routed experts' combine, formed here), the injection
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
+#include "basalt/core/diag_names.hpp"
 #include "basalt/log.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
@@ -153,6 +154,18 @@ void launch_stream_down(const Read& r, Mode mode, Scratch s, cudaStream_t stream
     float* values = s.partials;   // [m][R] the SiLU outputs
     with_mode(mode, [&]<Mode M>() {
         const auto submit = [&]<int Columns, bool Inject>() {
+            if constexpr (Columns == 1) {
+                if (basalt::core::exp_flag("hc_split", 0) == 1) {
+                    combine_stream_encode<Segment<16, 16>, M, Inject>
+                        <<<dim3(m * G::kStreams), 256, 0, stream>>>(r.in, r.inject, s.codes, s.controls, s.normalized);
+                    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+                    stream_down_gemv<Columns><<<dim3(G::kRank), 128, 0, stream>>>(
+                        s.codes, s.controls, (const std::uint8_t*) r.down.codes,
+                        reinterpret_cast<const Bf*>(r.down.scales), values, r.inject_out);
+                    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
+            }
             constexpr auto kernel = combine_stream_down<Columns, M, Inject>;
             const int bytes = prepare_shared<stream_down_shared_bytes<Columns>(), kernel, true>();
             // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
@@ -180,7 +193,8 @@ void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, 
     const bool stage = stream_stages(r, mode);
     const float* values = s.partials;
     using Sg = Segment<16, 16>;
-    const float* staged = stage ? s.staged : nullptr;
+    const bool split = m == 1 && basalt::core::exp_flag("hc_split", 0) == 1;
+    const float* staged = stage && !split ? s.staged : nullptr;
     using S = GroupedUpSchedule<Sg, 16>;
     if (r.fused_q8 && r.xq != nullptr && m == 1) {
         constexpr auto kernel = grouped_up_stream_atomic_kernel<Sg>;
@@ -390,6 +404,8 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
         launch_stream_down(r, mode, s, stream);
     return true;
 }
+
+void set_hc_split(bool on) { basalt::core::diagnostic_names().exp["hc_split"] = on ? 1.0 : 0.0; }
 
 }  // namespace hc_fp8_mix_internal
 

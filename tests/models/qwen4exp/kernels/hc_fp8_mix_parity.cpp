@@ -4,6 +4,7 @@
 // a checksum of all outputs, so two builds compare by it.
 //
 //     build/hc_fp8_mix_parity
+#include "../../../../src/models/qwen4exp/kernels/hc_fp8_mix_internal.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 
@@ -39,7 +40,12 @@ struct Out {
 };
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    bool hc_split = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--hc_split") == 0) hc_split = true;
+    K::hc_fp8_mix_internal::set_hc_split(hc_split);
     std::mt19937 rng(7u);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto codes = [&](size_t n) {
@@ -541,6 +547,110 @@ int main() {
         cudaStreamDestroy(pst);
         for (void* p : {(void*) pR, (void*) pM, (void*) pI, (void*) pXq, (void*) pXqRef, (void*) pTap})
             cudaFree(p);
+    }
+    // --exp hc_split=1 vs the default chain at T=1: every output, R_out out of place and in place, mixed, inject_out,
+    // the q8_1 row and the BF16 tap, full bytes, from different poison on the two sides.
+    {
+        constexpr size_t kXqRow = (size_t) (H / 32) * 36;
+        constexpr int64_t kTapLd = 5 * H, kTapSlot = 2;
+        float *pRw = nullptr, *pRo = nullptr, *pM = nullptr, *pI = nullptr;
+        uint8_t* pXq = nullptr;
+        uint16_t* pTap = nullptr;
+        cudaMalloc(&pRw, (size_t) KT * 4);
+        cudaMalloc(&pRo, (size_t) KT * 4);
+        cudaMalloc(&pM, (size_t) H * 4);
+        cudaMalloc(&pI, (size_t) S * 4);
+        cudaMalloc(&pXq, kXqRow);
+        cudaMalloc(&pTap, (size_t) kTapLd * 2);
+        cudaStream_t sst = nullptr;
+        cudaStreamCreateWithFlags(&sst, cudaStreamNonBlocking);
+        struct SplitOut {
+            std::vector<float> r, m, i;
+            std::vector<uint8_t> xq;
+            std::vector<uint16_t> tap;
+        };
+        auto split_run = [&](int mode, bool inject, bool in_place, bool fused, bool split) {
+            K::hc_fp8_mix_internal::set_hc_split(split);
+            const uint8_t poison = split ? 0x3c : 0xc3;
+            cudaMemset(pRo, poison, (size_t) KT * 4);
+            cudaMemset(pM, poison, (size_t) H * 4);
+            cudaMemset(pI, poison, (size_t) S * 4);
+            cudaMemset(pXq, poison, kXqRow);
+            if (in_place)
+                cudaMemcpy(pRw, d_R, (size_t) KT * 4, cudaMemcpyDeviceToDevice);
+            else
+                cudaMemset(pRw, poison, (size_t) KT * 4);
+            cudaMemset(pTap, 0, (size_t) kTapLd * 2);
+            cudaMemset(pTap + kTapSlot * H, poison, (size_t) H * 2);
+            cudaDeviceSynchronize();
+            K::HcFusedArgs a;
+            a.T = 1;
+            a.n_embd = H;
+            a.R = in_place ? pRw : d_R;
+            a.R_out = in_place ? pRw : pRo;
+            a.apply = mode != 0;
+            a.bo_prev = mode == 1 ? d_bo : nullptr;
+            a.c_parts = mode == 2 ? d_parts : nullptr;
+            a.c_w = mode == 2 ? d_cw : nullptr;
+            a.c_shared = mode == 2 ? d_sh : nullptr;
+            a.c_k = mode == 2 ? CK : 0;
+            a.inj_prev = mode != 0 ? d_inj : nullptr;
+            a.w_norm = d_gain;
+            a.w_down = w_down;
+            a.w_up = w_up;
+            a.w_inject = inject ? d_wi : nullptr;
+            a.inject_out = inject ? pI : nullptr;
+            a.mixed = pM;
+            a.xq = pXq;
+            a.tap_bf16 = pTap + kTapSlot * H;
+            a.tap_ld = kTapLd;
+            a.post_combine_v2 = fused;
+            if (!K::hc_fp8_mix_read(a, sst)) std::exit(1);
+            cudaStreamSynchronize(sst);
+            SplitOut o;
+            o.r.resize(KT);
+            o.m.resize(H);
+            o.i.resize(S);
+            o.xq.resize(kXqRow);
+            o.tap.resize((size_t) kTapLd);
+            cudaMemcpy(o.r.data(), in_place ? pRw : pRo, o.r.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(o.m.data(), pM, o.m.size() * 4, cudaMemcpyDeviceToHost);
+            if (inject) cudaMemcpy(o.i.data(), pI, o.i.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(o.xq.data(), pXq, o.xq.size(), cudaMemcpyDeviceToHost);
+            cudaMemcpy(o.tap.data(), pTap, o.tap.size() * 2, cudaMemcpyDeviceToHost);
+            return o;
+        };
+        int sb = 0, combos = 0;
+        for (int mode = 0; mode < 3; ++mode)
+            for (int inject = 0; inject < 2; ++inject)
+                for (int in_place = 0; in_place < 2; ++in_place)
+                    for (int fused = 0; fused < 2; ++fused) {
+                        ++combos;
+                        const SplitOut a = split_run(mode, inject != 0, in_place != 0, fused != 0, false);
+                        const SplitOut b = split_run(mode, inject != 0, in_place != 0, fused != 0, true);
+                        int bad_combo = 0;
+                        bad_combo += std::memcmp(a.r.data(), b.r.data(), a.r.size() * 4) != 0;
+                        bad_combo += std::memcmp(a.m.data(), b.m.data(), a.m.size() * 4) != 0;
+                        if (inject && std::memcmp(a.i.data(), b.i.data(), a.i.size() * 4) != 0) ++bad_combo;
+                        bad_combo += std::memcmp(a.xq.data(), b.xq.data(), a.xq.size()) != 0;
+                        bad_combo += std::memcmp(a.tap.data(), b.tap.data(), a.tap.size() * 2) != 0;
+                        if (bad_combo != 0) {
+                            std::printf("hc_fp8_mix_parity: hc_split mismatch mode %d inject %d in_place %d fused %d\n",
+                                        mode, inject, in_place, fused);
+                            ++sb;
+                        }
+                    }
+        std::printf("hc_fp8_mix_parity: hc_split on vs off T=1 (%d mode/inject/in-place/fused cases, R_out/mixed/"
+                    "inject_out/xq/tap full-byte): %d mismatching cases (must be 0)\n", combos, sb);
+        bad += sb;
+        cudaStreamDestroy(sst);
+        cudaFree(pRw);
+        cudaFree(pRo);
+        cudaFree(pM);
+        cudaFree(pI);
+        cudaFree(pXq);
+        cudaFree(pTap);
+        K::hc_fp8_mix_internal::set_hc_split(hc_split);
     }
     return bad == 0 ? 0 : 1;
 }
